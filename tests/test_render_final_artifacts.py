@@ -1,4 +1,3 @@
-import importlib.util
 import json
 import os
 import subprocess
@@ -9,26 +8,37 @@ from pathlib import Path
 
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
-RUNTIME_DB_PATH = REPO_ROOT / "literature-analysis" / "scripts" / "runtime_db.py"
+ANALYSIS_SCRIPTS = REPO_ROOT / "literature-analysis" / "scripts"
 RUN_ANALYSIS = REPO_ROOT / "literature-analysis" / "scripts" / "run_analysis.py"
 sys.dont_write_bytecode = True
 
 
-def load_module(path: Path, name: str):
-    spec = importlib.util.spec_from_file_location(name, path)
-    assert spec is not None and spec.loader is not None
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
+def load_runtime_modules():
+    scripts_path = str(ANALYSIS_SCRIPTS)
+    if scripts_path not in sys.path:
+        sys.path.insert(0, scripts_path)
+    from analysis_runtime import profiles, runtime_db  # noqa: PLC0415
+
+    return profiles, runtime_db
+
+
+def literature_classification() -> dict:
+    return {
+        "disciplines": ["computer science"],
+        "profile_id": "quantitative_empirical",
+        "confidence": "high",
+        "reason": "Fixture uses quantitative evaluation.",
+    }
 
 
 class RenderFinalArtifactsTests(unittest.TestCase):
     def test_render_outputs_include_optional_report_path(self):
-        runtime_db = load_module(RUNTIME_DB_PATH, "literature_digest_runtime_db")
+        profiles, runtime_db = load_runtime_modules()
 
         with tempfile.TemporaryDirectory() as td:
             source_path = Path(td) / "paper.md"
-            source_path.write_text("# Title\n", encoding="utf-8")
+            normalized_source = "# Title\n"
+            source_path.write_text(normalized_source, encoding="utf-8")
             db_path = Path(td) / ".literature_analysis_tmp" / "literature_analysis.db"
             runtime_db.initialize_database(db_path)
 
@@ -43,17 +53,30 @@ class RenderFinalArtifactsTests(unittest.TestCase):
                 runtime_db.set_runtime_input(connection, "input_hash", "sha256:abc")
                 runtime_db.set_runtime_input(connection, "model", "x")
                 runtime_db.set_runtime_input(connection, "language", "zh-CN")
+                runtime_db.store_source_document(
+                    connection,
+                    doc_key="normalized_source",
+                    content=normalized_source,
+                    metadata={},
+                )
+                connection.commit()
+                classification = literature_classification()
+                classified, code = profiles.persist_classification(
+                    db_path,
+                    {"literature_classification": classification},
+                )
+                self.assertEqual(code, 0, classified)
+                _profile, rubric = profiles.resolve_profile(
+                    profiles.load_catalogue(), classification["profile_id"]
+                )
                 runtime_db.store_digest_slots(
                     connection,
                     {
                         "tldr": {"paragraphs": ["digest body"]},
-                        "research_question_and_contributions": {
-                            "research_question": "question",
-                            "contributions": ["c1"],
-                        },
-                        "method_highlights": {"items": ["m1"]},
-                        "key_results": {"items": ["r1"]},
-                        "limitations_and_reproducibility": {"items": ["l1"]},
+                        "focus": {"items": ["question", "c1"]},
+                        "basis": {"items": ["m1"]},
+                        "analysis": {"items": ["r1"]},
+                        "limits": {"items": ["l1"]},
                     },
                 )
                 runtime_db.store_digest_section_summaries(
@@ -151,16 +174,12 @@ class RenderFinalArtifactsTests(unittest.TestCase):
                         "exclude_terms": [],
                     },
                 )
-                rubric = json.loads(
-                    (REPO_ROOT / "literature-analysis" / "assets" / "scoring_rubric.json").read_text(encoding="utf-8")
-                )
                 runtime_db.store_literature_score(
                     connection,
                     {
-                        "schema": "literature_score.v1",
+                        "schema": "literature_score.v2",
                         "rubric_id": rubric["rubric_id"],
-                        "paper_type": "empirical",
-                        "paper_type_reason": "Fixture paper uses empirical evidence.",
+                        "literature_classification": classification,
                         "overall_score": 100.0,
                         "confidence": 0.9,
                         "confidence_adjusted_score": 90.0,

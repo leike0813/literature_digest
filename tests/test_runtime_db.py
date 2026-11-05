@@ -1,19 +1,29 @@
-import importlib.util
+import sys
 import tempfile
 import unittest
 from pathlib import Path
 
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
-RUNTIME_DB_PATH = REPO_ROOT / "literature-analysis" / "scripts" / "analysis_runtime" / "runtime_db.py"
+ANALYSIS_SCRIPTS = REPO_ROOT / "literature-analysis" / "scripts"
 
 
 def load_runtime_db_module():
-    spec = importlib.util.spec_from_file_location("literature_digest_runtime_db", RUNTIME_DB_PATH)
-    assert spec is not None and spec.loader is not None
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
+    scripts_path = str(ANALYSIS_SCRIPTS)
+    if scripts_path not in sys.path:
+        sys.path.insert(0, scripts_path)
+    from analysis_runtime import runtime_db  # noqa: PLC0415
+
+    return runtime_db
+
+
+def load_profiles_module():
+    scripts_path = str(ANALYSIS_SCRIPTS)
+    if scripts_path not in sys.path:
+        sys.path.insert(0, scripts_path)
+    from analysis_runtime import profiles  # noqa: PLC0415
+
+    return profiles
 
 
 class RuntimeDbTests(unittest.TestCase):
@@ -240,17 +250,34 @@ class RuntimeDbTests(unittest.TestCase):
             runtime_db.initialize_database(db_path)
             with runtime_db.connect_db(db_path) as connection:
                 runtime_db.set_runtime_input(connection, "language", "zh-CN")
+                runtime_db.set_runtime_input(connection, "tmp_dir", str(db_path.parent))
+                runtime_db.store_source_document(
+                    connection,
+                    doc_key="normalized_source",
+                    content="# Title\n\n# Introduction\nText\n",
+                    metadata={},
+                )
+                connection.commit()
+                classification = {
+                    "disciplines": ["computer science"],
+                    "profile_id": "quantitative_empirical",
+                    "confidence": "high",
+                    "reason": "Fixture uses quantitative evaluation.",
+                }
+                profiles = load_profiles_module()
+                classified, code = profiles.persist_classification(
+                    db_path,
+                    {"literature_classification": classification},
+                )
+                self.assertEqual(code, 0, classified)
                 runtime_db.store_digest_slots(
                     connection,
                     {
                         "tldr": {"paragraphs": ["digest body"]},
-                        "research_question_and_contributions": {
-                            "research_question": "question",
-                            "contributions": ["c1", "c2"],
-                        },
-                        "method_highlights": {"items": ["m1"]},
-                        "key_results": {"items": ["r1"]},
-                        "limitations_and_reproducibility": {"items": ["l1"]},
+                        "focus": {"items": ["question", "c1", "c2"]},
+                        "basis": {"items": ["m1"]},
+                        "analysis": {"items": ["r1"]},
+                        "limits": {"items": ["l1"]},
                     },
                 )
                 runtime_db.store_digest_section_summaries(

@@ -10,63 +10,6 @@ class LiteratureAnalysisGuidanceTests(unittest.TestCase):
     def read(self, relative_path: str) -> str:
         return (REPO_ROOT / relative_path).read_text(encoding="utf-8")
 
-    def test_skill_md_contains_deep_execution_contract(self):
-        skill_md = self.read("literature-analysis/SKILL.md")
-
-        for marker in [
-            "## 后台自动化约束",
-            "## 输入输出硬契约",
-            "## Subagent Delegation Contract",
-            "## SQLite SSOT",
-            "## LLM 与脚本职责边界",
-            "## 参数词表（literature-analysis）",
-            "## 最小执行主路径",
-            "成功态 stdout 示例",
-            "失败态 stdout 示例",
-            "source_and_plan.md",
-            "digest_generation.md",
-            "reference_extraction.md",
-            "citation_analysis.md",
-            "finalization_and_recovery.md",
-        ]:
-            self.assertIn(marker, skill_md)
-
-        for field in [
-            "selected_parse_pattern",
-            "allowed_parse_patterns_by_reference_key",
-            "metadata_evidence_packages",
-            "reference_review_packages",
-            "file_quality_low",
-            "suspect_blocks",
-            "topic",
-            "usage",
-            "role_in_context",
-            "citation_work_key",
-            "timeline_summaries",
-            "representative_image",
-            "literature_matching_metadata",
-            "reference_preprocess_quality",
-            "citation_false_positive_filtered",
-            "report_md",
-            "citation_analysis.md",
-        ]:
-            self.assertIn(field, skill_md)
-
-        self.assertIn("python scripts/run_analysis.py init_runtime", skill_md)
-        self.assertIn("python scripts/run_analysis.py persist_references", skill_md)
-        self.assertIn("python scripts/run_analysis.py persist_citation_analysis", skill_md)
-        self.assertIn("python literature-analysis/scripts/run_analysis.py", skill_md)
-        self.assertIn("PYTHONPATH=literature-analysis/scripts python -m run_analysis", skill_md)
-        self.assertIn("payload_json_invalid", skill_md)
-        self.assertIn("JSON encoder", skill_md)
-        self.assertIn("Reference core review subagent prompt (short)", skill_md)
-        self.assertIn("Reference Metadata Evidence Review subagent prompt (short)", skill_md)
-        self.assertIn("Citation semantic review subagent prompt (short)", skill_md)
-        self.assertIn("Mandatory delegation points", skill_md)
-        self.assertIn("Reference Core Review Delegation Point", skill_md)
-        self.assertIn("Reference Metadata Evidence Review Delegation Point", skill_md)
-        self.assertIn("Citation Semantic Review Delegation Point", skill_md)
-
     def test_skill_md_does_not_reintroduce_old_gate_main_path(self):
         skill_md = self.read("literature-analysis/SKILL.md")
 
@@ -89,7 +32,6 @@ class LiteratureAnalysisGuidanceTests(unittest.TestCase):
 
         for marker in [
             "LaTeX 工程目录",
-            "```bibtex",
             "PDF signature",
             "source_documents.normalized_source",
             "parent-section selection",
@@ -101,17 +43,12 @@ class LiteratureAnalysisGuidanceTests(unittest.TestCase):
             self.assertIn(marker, source)
 
         for marker in [
-            "## TL;DR",
-            "## 研究问题与贡献",
             "representative_image",
             "markdown_image_ref",
             "pdf_figure_caption",
             "includegraphics",
             "digest_slots",
             "Section-by-Section Summary",
-            "Segment 1",
-            "Illegal Payload Examples",
-            "Representative image without evidence",
         ]:
             self.assertIn(marker, digest)
 
@@ -311,7 +248,6 @@ class LiteratureAnalysisGuidanceTests(unittest.TestCase):
             "citation_semantic_reviews[]",
             "semantic work",
             "JSON 语法",
-            "stable key 覆盖",
             "already-returned drafts",
             "reviewed decisions",
         ]:

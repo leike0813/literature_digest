@@ -4,31 +4,34 @@ Define a source-grounded, auditable paper scoring capability that separates obse
 ## Requirements
 ### Requirement: Scoring SHALL Use A Fixed Six-Dimension Rubric
 
-The scorer SHALL evaluate methodological rigor at 25%, evidence completeness at 20%, reproducibility at 15%, innovation signals at 15%, research impact potential at 15%, and writing quality at 10% using the canonical rubric distributed with the Skill. The canonical rubric SHALL be the sole definition of paper-type choices and descriptions, dimension and criterion keys, display names, prompts, ordering, configured weights, and maximum scores used by the agent-facing review form.
+The scorer SHALL select a canonical rubric from the persisted classification. Every profile SHALL use exactly six dimensions weighted 25/20/15/15/15/10 percent in order, with writing quality last. Quantitative empirical assessment SHALL retain its original criteria. Other profiles SHALL use their specialized dimensions. The catalogue SHALL own keys, prompts, ordering, weights and maxima.
 
 #### Scenario: Complete empirical-paper assessment
 
-- **WHEN** the agent submits a complete generated review form with every canonical criterion applicable and scored
-- **THEN** the runtime computes all six dimension scores on a 0–100 scale
-- **AND** computes the quality total from the configured dimension weights.
+- **WHEN** a quantitative empirical review is submitted with all criteria scored
+- **THEN** runtime computes the original six dimension scores and weighted quality total
+
+#### Scenario: Specialized profiles use the same output size
+
+- **WHEN** any non-quantitative profile is assessed
+- **THEN** its review form and public score contain exactly six dimensions with the shared ordered weights
+- **AND** its dimension names and criteria describe its own research paradigm
 
 #### Scenario: Review form is generated from the rubric
 
 - **WHEN** the scoring stage is prepared
-- **THEN** the runtime prepopulates every rubric-owned paper-type, dimension, and criterion field in rubric order
-- **AND** the agent does not need to author enum values, stable keys, maximum scores, or configured weights.
+- **THEN** runtime prepopulates the selected profile, classification and all dimension and criterion definitions in rubric order
+- **AND** the agent supplies only semantic answers
 
 #### Scenario: Agent changes a runtime-owned scoring field
 
-- **WHEN** a submitted draft changes a rubric-owned field or removes a canonical form entry
-- **THEN** the runtime rejects the draft with `score_review_invalid`
-- **AND** identifies the failure with `locked_field_changed` or `incomplete_answer` as applicable.
+- **WHEN** a submitted draft changes a locked classification or rubric field
+- **THEN** runtime rejects it with score_review_invalid and locked_field_changed
 
 #### Scenario: Agent submits runtime-owned scoring fields
 
-- **WHEN** the submitted draft changes weights, maximum scores, names, keys, prompts, ordering, or any other locked rubric field
-- **THEN** the runtime rejects the draft with `score_review_invalid`
-- **AND** reports `locked_field_changed`.
+- **WHEN** a draft changes weights, maxima, names, keys, prompts or ordering
+- **THEN** runtime rejects it with score_review_invalid and locked_field_changed
 
 ### Requirement: Scoring SHALL Separate Quality And Confidence
 
@@ -49,25 +52,23 @@ The public score artifact SHALL expose `overall_score`, `confidence`, and `confi
 
 ### Requirement: Scoring SHALL Support Inapplicable Criteria
 
-The scorer SHALL distinguish a genuinely inapplicable criterion from a low-scoring or weakly evidenced criterion.
+The scorer SHALL distinguish genuinely inapplicable criteria from low scores or weak evidence, using the selected profile's complete criterion set.
 
 #### Scenario: Some criteria in a dimension are inapplicable
 
-- **WHEN** at least one criterion in a dimension is `not_applicable` and at least one is `scored`
-- **THEN** the dimension score is normalized over the applicable maximum points
-- **AND** the dimension retains its configured weight.
+- **WHEN** a dimension contains both not_applicable and scored criteria
+- **THEN** its score is normalized over applicable maxima and retains its configured weight
 
 #### Scenario: Entire dimension is inapplicable
 
-- **WHEN** every criterion in one dimension is `not_applicable`
-- **THEN** the public dimension has null score and confidence with zero effective weight
-- **AND** its configured weight is redistributed proportionally over active dimensions
-- **AND** the runtime records a warning.
+- **WHEN** every criterion in a dimension is not_applicable
+- **THEN** its score and confidence are null, its effective weight is zero and its configured weight is proportionally redistributed with a warning
+- **AND** the dimension remains present so the artifact still contains exactly six dimensions
 
 #### Scenario: Nothing is scorable
 
-- **WHEN** all six dimensions have no applicable criteria
-- **THEN** the runtime rejects the payload with `score_payload_invalid`.
+- **WHEN** all selected dimensions have no applicable criteria
+- **THEN** runtime rejects the payload with score_payload_invalid
 
 ### Requirement: Scoring SHALL Be Grounded In Normalized Source Evidence
 
@@ -99,50 +100,49 @@ Every positive source quotation submitted as evidence SHALL resolve to the norma
 
 ### Requirement: Scoring SHALL Validate Complete Canonical Coverage
 
-The runtime SHALL generate a self-describing review form for the exact canonical rubric and source snapshot. The agent SHALL select exactly one generated paper-type choice and SHALL only supply paper-type reasoning, dimension confidence and summaries, criterion applicability, scores, reasons, and evidence quotations.
+Runtime SHALL generate a self-describing review form for the selected profile, classification, rubric and source snapshot. The agent SHALL supply only dimension confidence and summaries, criterion applicability, scores, reasons and evidence quotations. Classification SHALL be locked rather than selected again during scoring.
 
 #### Scenario: Review form is prepared
 
-- **WHEN** scoring prerequisites exist and the agent prepares the scoring stage
-- **THEN** the runtime writes an immutable original form and an editable draft to distinct temporary paths
-- **AND** returns both paths, the editable field set, and a submit command without inlining every criterion.
+- **WHEN** scoring prerequisites exist
+- **THEN** runtime writes distinct original and draft forms and returns their paths, editable fields and submit command
 
 #### Scenario: Prepare is repeated for the same form
 
-- **WHEN** prepare is called again with the same normalized-source and rubric snapshot hashes
-- **THEN** the runtime returns the same form identity and paths
-- **AND** does not overwrite an existing draft.
+- **WHEN** source, classification and rubric snapshots are unchanged
+- **THEN** prepare returns the same identity and paths without overwriting the draft
 
 #### Scenario: Form source or rubric is stale
 
-- **WHEN** a submitted form identity does not match the current normalized-source and rubric snapshot hashes
-- **THEN** the runtime rejects the draft with `score_review_invalid`
-- **AND** reports `stale_form`.
+- **WHEN** a submitted form differs from the current source, classification or rubric snapshot
+- **THEN** runtime rejects it with score_review_invalid and stale_form
 
 #### Scenario: Coverage or enum is invalid
 
-- **WHEN** the draft selects zero or multiple paper types, leaves a required semantic answer incomplete, supplies an invalid applicable score, or supplies a score for an inapplicable criterion
-- **THEN** the runtime rejects the draft with `score_review_invalid`
-- **AND** reports `invalid_selection` or `incomplete_answer` with the affected field.
+- **WHEN** a required answer is incomplete, an applicable score is invalid or an inapplicable criterion has a score
+- **THEN** runtime rejects the draft with score_review_invalid and identifies the affected field
 
 #### Scenario: Coverage is exact
 
-- **WHEN** locked fields match, exactly one paper type is selected, and all editable answers are valid
-- **THEN** the runtime derives criterion statuses and evidence line ranges
-- **AND** persists the same normalized computed assessment used by the public `literature_score.v1` artifact.
+- **WHEN** all locked definitions match and all editable answers are valid
+- **THEN** runtime derives statuses and evidence line ranges and persists the computed literature_score.v2 assessment
 
 ### Requirement: Runtime SHALL Render One Stable Score Artifact
 
-The scorer SHALL render `literature_score.json` from DB-backed score state, validate it, register it, and expose its absolute path as `literature_score_path`.
+Runtime SHALL render, validate and register literature_score.json from DB-backed state. The artifact SHALL use literature_score.v2 and contain literature_classification, rubric_id, the three aggregate values and all six selected dimensions and their criteria. Definitions SHALL match the selected rubric, and the public schema SHALL reject any dimension count other than six.
 
 #### Scenario: Score artifact is rendered
 
 - **WHEN** valid scoring state is finalized
-- **THEN** `literature_score.json` contains rubric identity, paper type, all three aggregate values, all six dimensions, and every canonical criterion
-- **AND** `artifact_registry` records its absolute path.
+- **THEN** literature_score.json contains the selected classification and complete rubric results
+- **AND** artifact_registry records its absolute literature_score_path
+
+#### Scenario: Public dimension count is invalid
+
+- **WHEN** a public score contains fewer or more than six dimensions
+- **THEN** schema validation rejects the score
 
 #### Scenario: A criterion is inapplicable
 
-- **WHEN** a canonical criterion is `not_applicable`
-- **THEN** it remains present in the public artifact
-- **AND** its score is null while its maximum score and reason remain visible.
+- **WHEN** a canonical criterion is not_applicable
+- **THEN** it remains in the artifact with null score, maximum score and reason

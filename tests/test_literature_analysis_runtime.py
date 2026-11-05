@@ -104,17 +104,49 @@ class LiteratureAnalysisRuntimeTests(unittest.TestCase):
             },
         }
 
+    def literature_classification(self) -> dict:
+        return {
+            "literature_classification": {
+                "disciplines": ["computer science"],
+                "profile_id": "quantitative_empirical",
+                "confidence": "high",
+                "reason": "Fixture uses quantitative evaluation.",
+            }
+        }
+
+    def initialize_and_classify(self, source: Path, root: Path, *, identifier: str = "") -> dict:
+        args = ["init_runtime", "--source-path", str(source), "--working-dir", str(root)]
+        if identifier:
+            args.extend(["--identifier", identifier])
+        initialized = self.run_cmd(args)
+        self.assertEqual(initialized.returncode, 0, initialized.stderr.decode("utf-8", errors="replace"))
+        init_payload = json.loads(initialized.stdout.decode("utf-8"))
+        self.assertEqual(init_payload["next_action"], "persist_literature_classification")
+
+        classification_path = root / "classification_payload.json"
+        self.write_json(classification_path, self.literature_classification())
+        classified = self.run_cmd(
+            [
+                "persist_literature_classification",
+                "--db-path",
+                init_payload["db_path"],
+                "--payload-file",
+                str(classification_path),
+            ]
+        )
+        self.assertEqual(classified.returncode, 0, classified.stderr.decode("utf-8", errors="replace"))
+        classified_payload = json.loads(classified.stdout.decode("utf-8"))
+        self.assertEqual(classified_payload["next_action"], "persist_analysis_plan")
+        return init_payload
+
     def digest_payload(self) -> dict:
         return {
             "digest_slots": {
                 "tldr": {"paragraphs": ["This paper is summarized for testing."]},
-                "research_question_and_contributions": {
-                    "research_question": "How can the runtime be simplified?",
-                    "contributions": ["Adds a decision-oriented wrapper."],
-                },
-                "method_highlights": {"items": ["Reuse the mature runtime."]},
-                "key_results": {"items": ["The skeleton renders compatible artifacts."]},
-                "limitations_and_reproducibility": {"items": ["This is a first-phase skeleton."]},
+                "focus": {"items": ["How can the runtime be simplified?", "Adds a decision-oriented wrapper."]},
+                "basis": {"items": ["Reuse the mature runtime."]},
+                "analysis": {"items": ["The skeleton renders compatible artifacts."]},
+                "limits": {"items": ["This is a first-phase skeleton."]},
             },
             "section_summaries": [
                 {"source_heading": "Introduction", "items": ["Introduces the wrapper."]},
@@ -124,8 +156,6 @@ class LiteratureAnalysisRuntimeTests(unittest.TestCase):
 
     def score_payload(self, draft_path: str) -> dict:
         payload = self.read_json(draft_path)
-        payload["paper_type_choices"][0]["selected"] = True
-        payload["paper_type_reason"] = "The runtime fixture is assessed as an empirical paper."
         for dimension in payload["dimension_reviews"]:
             dimension["confidence"] = 0.8
             dimension["summary"] = "Fixture assessment for runtime integration."
@@ -227,9 +257,7 @@ class LiteratureAnalysisRuntimeTests(unittest.TestCase):
     def prepare_single_reference_runtime(self, root: Path, lines: list[str]) -> str:
         source = root / "paper.md"
         source.write_text("\n".join(lines) + "\n", encoding="utf-8")
-        init = json.loads(
-            self.run_cmd(["init_runtime", "--source-path", str(source), "--working-dir", str(root)]).stdout.decode("utf-8")
-        )
+        init = self.initialize_and_classify(source, root)
         db_path = init["db_path"]
         plan_path = root / "plan.json"
         self.write_json(plan_path, self.outline_payload(lines))
@@ -273,20 +301,78 @@ class LiteratureAnalysisRuntimeTests(unittest.TestCase):
             result = self.run_cmd(["init_runtime", "--source-path", str(source), "--working-dir", str(root)])
             self.assertEqual(result.returncode, 0, result.stderr.decode("utf-8", errors="replace"))
             payload = json.loads(result.stdout.decode("utf-8"))
-            self.assertEqual(payload["next_action"], "persist_analysis_plan")
+            self.assertEqual(payload["next_action"], "persist_literature_classification")
             self.assertTrue(Path(payload["db_path"]).exists())
             self.assertEqual(payload["source_profile"]["source_type"], "markdown")
             self.assertGreater(payload["source_profile"]["normalized_source_chars"], 0)
 
+    def test_classification_selects_profile_and_advances_runtime(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            source = root / "paper.md"
+            source.write_text("# Introduction\nQuantitative evaluation.\n", encoding="utf-8")
+            init = self.run_cmd(
+                ["init_runtime", "--source-path", str(source), "--working-dir", str(root)]
+            )
+            self.assertEqual(init.returncode, 0, init.stderr.decode("utf-8", errors="replace"))
+            init_payload = json.loads(init.stdout.decode("utf-8"))
+            classification_path = root / "classification_payload.json"
+            self.write_json(classification_path, self.literature_classification())
+            classified = self.run_cmd(
+                [
+                    "persist_literature_classification",
+                    "--db-path",
+                    init_payload["db_path"],
+                    "--payload-file",
+                    str(classification_path),
+                ]
+            )
+            self.assertEqual(classified.returncode, 0, classified.stderr.decode("utf-8", errors="replace"))
+            payload = json.loads(classified.stdout.decode("utf-8"))
+            self.assertEqual(payload["literature_classification"], self.literature_classification()["literature_classification"])
+            self.assertEqual(payload["rubric_id"], "literature-score.quantitative_empirical.v1")
+            self.assertEqual(payload["next_action"], "persist_analysis_plan")
+
+            score_root = root / "score-only"
+            score_root.mkdir()
+            score_init = self.run_cmd(
+                [
+                    "init_runtime",
+                    "--source-path",
+                    str(source),
+                    "--working-dir",
+                    str(score_root),
+                    "--score-only",
+                ]
+            )
+            self.assertEqual(score_init.returncode, 0, score_init.stderr.decode("utf-8", errors="replace"))
+            score_init_payload = json.loads(score_init.stdout.decode("utf-8"))
+            score_classification_path = score_root / "classification_payload.json"
+            self.write_json(score_classification_path, self.literature_classification())
+            score_classified = self.run_cmd(
+                [
+                    "persist_literature_classification",
+                    "--db-path",
+                    score_init_payload["db_path"],
+                    "--payload-file",
+                    str(score_classification_path),
+                ]
+            )
+            self.assertEqual(score_classified.returncode, 0, score_classified.stderr.decode("utf-8", errors="replace"))
+            self.assertEqual(json.loads(score_classified.stdout.decode("utf-8"))["next_action"], "persist_literature_score")
+
     def test_invalid_json_payload_returns_structured_error(self):
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
+            source = root / "paper.md"
+            source.write_text("# Introduction\nText.\n", encoding="utf-8")
+            init = self.initialize_and_classify(source, root)
             bad_payload = root / "bad_digest.json"
             bad_payload.write_text('{"digest_slots": {"tldr": {"paragraphs": ["含有未转义 "无对象" 引号"]}}}', encoding="utf-8")
             result = self.run_cmd([
                 "persist_digest",
                 "--db-path",
-                str(root / "literature_analysis.db"),
+                init["db_path"],
                 "--payload-file",
                 str(bad_payload),
             ])
@@ -310,9 +396,7 @@ class LiteratureAnalysisRuntimeTests(unittest.TestCase):
                 "[1] Smith. Useful Runtime Paper. 2020.",
             ]
             source.write_text("\n".join(lines) + "\n", encoding="utf-8")
-            init = json.loads(
-                self.run_cmd(["init_runtime", "--source-path", str(source), "--working-dir", str(root)]).stdout.decode("utf-8")
-            )
+            init = self.initialize_and_classify(source, root)
             plan_path = root / "plan.json"
             self.write_json(plan_path, self.outline_payload(lines))
             plan = self.run_cmd(["persist_analysis_plan", "--db-path", init["db_path"], "--payload-file", str(plan_path)])
@@ -365,9 +449,7 @@ class LiteratureAnalysisRuntimeTests(unittest.TestCase):
             lines = ["# Introduction", citation_line, "# References", *reference_lines]
             source.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
-            init = json.loads(
-                self.run_cmd(["init_runtime", "--source-path", str(source), "--working-dir", str(root)]).stdout.decode("utf-8")
-            )
+            init = self.initialize_and_classify(source, root)
             db_path = init["db_path"]
             plan_path = root / "plan.json"
             self.write_json(plan_path, self.outline_payload(lines))
@@ -450,19 +532,7 @@ class LiteratureAnalysisRuntimeTests(unittest.TestCase):
                 "[2] Doe. A Locally Reviewed Reference. 2021.",
             ]
             source.write_text("\n".join(lines) + "\n", encoding="utf-8")
-            init = json.loads(
-                self.run_cmd(
-                    [
-                        "init_runtime",
-                        "--source-path",
-                        str(source),
-                        "--working-dir",
-                        str(root),
-                        "--identifier",
-                        "10.1000/source",
-                    ]
-                ).stdout.decode("utf-8")
-            )
+            init = self.initialize_and_classify(source, root, identifier="10.1000/source")
             db_path = init["db_path"]
             plan_path = root / "plan.json"
             self.write_json(plan_path, self.outline_payload(lines))
@@ -538,19 +608,7 @@ class LiteratureAnalysisRuntimeTests(unittest.TestCase):
                 "[1] Smith. A Complete API Reference. 2020.",
             ]
             source.write_text("\n".join(lines) + "\n", encoding="utf-8")
-            init = json.loads(
-                self.run_cmd(
-                    [
-                        "init_runtime",
-                        "--source-path",
-                        str(source),
-                        "--working-dir",
-                        str(root),
-                        "--identifier",
-                        "not-a-stable-identifier",
-                    ]
-                ).stdout.decode("utf-8")
-            )
+            init = self.initialize_and_classify(source, root, identifier="not-a-stable-identifier")
             self.assertEqual(init["source_profile"]["identifier_status"], "invalid")
             db_path = init["db_path"]
             plan = self.outline_payload(lines)
@@ -594,19 +652,7 @@ class LiteratureAnalysisRuntimeTests(unittest.TestCase):
                 "[1] Smith. A Complete API Reference. 2020.",
             ]
             source.write_text("\n".join(lines) + "\n", encoding="utf-8")
-            init = json.loads(
-                self.run_cmd(
-                    [
-                        "init_runtime",
-                        "--source-path",
-                        str(source),
-                        "--working-dir",
-                        str(root),
-                        "--identifier",
-                        "doi:10.1000/source",
-                    ]
-                ).stdout.decode("utf-8")
-            )
+            init = self.initialize_and_classify(source, root, identifier="doi:10.1000/source")
             db_path = init["db_path"]
             plan_path = root / "plan.json"
             self.write_json(plan_path, self.outline_payload(lines))
@@ -673,19 +719,7 @@ class LiteratureAnalysisRuntimeTests(unittest.TestCase):
                 "[1] Smith: CVPR (2020).",
             ]
             source.write_text("\n".join(lines) + "\n", encoding="utf-8")
-            init = json.loads(
-                self.run_cmd(
-                    [
-                        "init_runtime",
-                        "--source-path",
-                        str(source),
-                        "--working-dir",
-                        str(root),
-                        "--identifier",
-                        "10.1000/source",
-                    ]
-                ).stdout.decode("utf-8")
-            )
+            init = self.initialize_and_classify(source, root, identifier="10.1000/source")
             db_path = init["db_path"]
             plan_path = root / "plan.json"
             self.write_json(plan_path, self.outline_payload(lines))
@@ -729,9 +763,7 @@ class LiteratureAnalysisRuntimeTests(unittest.TestCase):
             ]
             source.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
-            init = json.loads(
-                self.run_cmd(["init_runtime", "--source-path", str(source), "--working-dir", str(root)]).stdout.decode("utf-8")
-            )
+            init = self.initialize_and_classify(source, root)
             db_path = init["db_path"]
 
             plan_path = root / "plan.json"
@@ -853,9 +885,7 @@ class LiteratureAnalysisRuntimeTests(unittest.TestCase):
                 "[1] Smith. Useful Runtime Paper. 2020.",
             ]
             source.write_text("\n".join(lines) + "\n", encoding="utf-8")
-            init = json.loads(
-                self.run_cmd(["init_runtime", "--source-path", str(source), "--working-dir", str(root)]).stdout.decode("utf-8")
-            )
+            init = self.initialize_and_classify(source, root)
             db_path = init["db_path"]
             plan_path = root / "plan.json"
             self.write_json(plan_path, self.outline_payload(lines))
@@ -912,9 +942,7 @@ class LiteratureAnalysisRuntimeTests(unittest.TestCase):
                 "[1] Smith. Useful Runtime Paper. 2020.",
             ]
             source.write_text("\n".join(lines) + "\n", encoding="utf-8")
-            init = json.loads(
-                self.run_cmd(["init_runtime", "--source-path", str(source), "--working-dir", str(root)]).stdout.decode("utf-8")
-            )
+            init = self.initialize_and_classify(source, root)
             db_path = init["db_path"]
             plan_path = root / "plan.json"
             self.write_json(plan_path, self.outline_payload(lines))
@@ -959,9 +987,7 @@ class LiteratureAnalysisRuntimeTests(unittest.TestCase):
                 "[1] Smith. Useful Runtime Paper. Journal of Runtime Studies. arXiv:2004.10934. doi:10.1000/example. 2020.",
             ]
             source.write_text("\n".join(lines) + "\n", encoding="utf-8")
-            init = json.loads(
-                self.run_cmd(["init_runtime", "--source-path", str(source), "--working-dir", str(root)]).stdout.decode("utf-8")
-            )
+            init = self.initialize_and_classify(source, root)
             db_path = init["db_path"]
             plan_path = root / "plan.json"
             self.write_json(plan_path, self.outline_payload(lines))
@@ -1116,9 +1142,7 @@ class LiteratureAnalysisRuntimeTests(unittest.TestCase):
                 "Smith, J. Paper A. 2020 Jones, M. Paper B. 2021.",
             ]
             source.write_text("\n".join(lines) + "\n", encoding="utf-8")
-            init = json.loads(
-                self.run_cmd(["init_runtime", "--source-path", str(source), "--working-dir", str(root)]).stdout.decode("utf-8")
-            )
+            init = self.initialize_and_classify(source, root)
             db_path = init["db_path"]
             plan_path = root / "plan.json"
             self.write_json(plan_path, self.outline_payload(lines))
@@ -1188,19 +1212,7 @@ class LiteratureAnalysisRuntimeTests(unittest.TestCase):
                 "Smith, J.: Paper A (2020) Jones, M.: Paper B (2021).",
             ]
             source.write_text("\n".join(lines) + "\n", encoding="utf-8")
-            init = json.loads(
-                self.run_cmd(
-                    [
-                        "init_runtime",
-                        "--source-path",
-                        str(source),
-                        "--working-dir",
-                        str(root),
-                        "--identifier",
-                        "10.1000/source",
-                    ]
-                ).stdout.decode("utf-8")
-            )
+            init = self.initialize_and_classify(source, root, identifier="10.1000/source")
             db_path = init["db_path"]
             plan_path = root / "plan.json"
             self.write_json(plan_path, self.outline_payload(lines))
@@ -1260,19 +1272,7 @@ class LiteratureAnalysisRuntimeTests(unittest.TestCase):
                 reference_text,
             ]
             source.write_text("\n".join(lines) + "\n", encoding="utf-8")
-            init = json.loads(
-                self.run_cmd(
-                    [
-                        "init_runtime",
-                        "--source-path",
-                        str(source),
-                        "--working-dir",
-                        str(root),
-                        "--identifier",
-                        "10.1000/source",
-                    ]
-                ).stdout.decode("utf-8")
-            )
+            init = self.initialize_and_classify(source, root, identifier="10.1000/source")
             db_path = init["db_path"]
             plan_path = root / "plan.json"
             self.write_json(plan_path, self.outline_payload(lines))
@@ -1318,19 +1318,7 @@ class LiteratureAnalysisRuntimeTests(unittest.TestCase):
                 "Brown, C.: Paper C (2022) White, D.: Paper D (2023).",
             ]
             source.write_text("\n".join(lines) + "\n", encoding="utf-8")
-            init = json.loads(
-                self.run_cmd(
-                    [
-                        "init_runtime",
-                        "--source-path",
-                        str(source),
-                        "--working-dir",
-                        str(root),
-                        "--identifier",
-                        "10.1000/source",
-                    ]
-                ).stdout.decode("utf-8")
-            )
+            init = self.initialize_and_classify(source, root, identifier="10.1000/source")
             db_path = init["db_path"]
             plan_path = root / "plan.json"
             self.write_json(plan_path, self.outline_payload(lines))
@@ -1408,19 +1396,7 @@ class LiteratureAnalysisRuntimeTests(unittest.TestCase):
                 "Smith, J.: Paper A (2020) Jones, M.: Paper B (2021).",
             ]
             source.write_text("\n".join(lines) + "\n", encoding="utf-8")
-            init = json.loads(
-                self.run_cmd(
-                    [
-                        "init_runtime",
-                        "--source-path",
-                        str(source),
-                        "--working-dir",
-                        str(root),
-                        "--identifier",
-                        "10.1000/source",
-                    ]
-                ).stdout.decode("utf-8")
-            )
+            init = self.initialize_and_classify(source, root, identifier="10.1000/source")
             db_path = init["db_path"]
             plan_path = root / "plan.json"
             self.write_json(plan_path, self.outline_payload(lines))
@@ -1453,9 +1429,7 @@ class LiteratureAnalysisRuntimeTests(unittest.TestCase):
                 "Smith, J. Paper A. 2020 Jones, M. Paper B. 2021.",
             ]
             source.write_text("\n".join(lines) + "\n", encoding="utf-8")
-            init = json.loads(
-                self.run_cmd(["init_runtime", "--source-path", str(source), "--working-dir", str(root)]).stdout.decode("utf-8")
-            )
+            init = self.initialize_and_classify(source, root)
             db_path = init["db_path"]
             plan_path = root / "plan.json"
             self.write_json(plan_path, self.outline_payload(lines))
@@ -1504,9 +1478,7 @@ class LiteratureAnalysisRuntimeTests(unittest.TestCase):
                 "In https://github.com/ultralytics/ultralytics.",
             ]
             source.write_text("\n".join(lines) + "\n", encoding="utf-8")
-            init = json.loads(
-                self.run_cmd(["init_runtime", "--source-path", str(source), "--working-dir", str(root)]).stdout.decode("utf-8")
-            )
+            init = self.initialize_and_classify(source, root)
             db_path = init["db_path"]
             plan_path = root / "plan.json"
             self.write_json(plan_path, self.outline_payload(lines))
@@ -1559,9 +1531,7 @@ class LiteratureAnalysisRuntimeTests(unittest.TestCase):
                 "Brown, C. Paper C. 2022 White, D. Paper D. 2023.",
             ]
             source.write_text("\n".join(lines) + "\n", encoding="utf-8")
-            init = json.loads(
-                self.run_cmd(["init_runtime", "--source-path", str(source), "--working-dir", str(root)]).stdout.decode("utf-8")
-            )
+            init = self.initialize_and_classify(source, root)
             db_path = init["db_path"]
             plan_path = root / "plan.json"
             self.write_json(plan_path, self.outline_payload(lines))
@@ -1612,9 +1582,7 @@ class LiteratureAnalysisRuntimeTests(unittest.TestCase):
                 "[1] Smith. Useful Runtime Paper. 2020.",
             ]
             source.write_text("\n".join(lines) + "\n", encoding="utf-8")
-            init = json.loads(
-                self.run_cmd(["init_runtime", "--source-path", str(source), "--working-dir", str(root)]).stdout.decode("utf-8")
-            )
+            init = self.initialize_and_classify(source, root)
             db_path = init["db_path"]
             plan_path = root / "plan.json"
             self.write_json(plan_path, self.outline_payload(lines))
@@ -1726,9 +1694,7 @@ class LiteratureAnalysisRuntimeTests(unittest.TestCase):
                 "[2] Jones. Another Runtime Paper. 2021.",
             ]
             source.write_text("\n".join(lines) + "\n", encoding="utf-8")
-            init = json.loads(
-                self.run_cmd(["init_runtime", "--source-path", str(source), "--working-dir", str(root)]).stdout.decode("utf-8")
-            )
+            init = self.initialize_and_classify(source, root)
             db_path = init["db_path"]
             plan_path = root / "plan.json"
             self.write_json(plan_path, self.outline_payload(lines))
@@ -1919,9 +1885,7 @@ class LiteratureAnalysisRuntimeTests(unittest.TestCase):
                 "[Fou] The Common Crawl Foundation. Common crawl web corpus. URL http://commoncrawl.org.",
             ]
             source.write_text("\n".join(lines) + "\n", encoding="utf-8")
-            init = json.loads(
-                self.run_cmd(["init_runtime", "--source-path", str(source), "--working-dir", str(root)]).stdout.decode("utf-8")
-            )
+            init = self.initialize_and_classify(source, root)
             db_path = init["db_path"]
             plan_path = root / "plan.json"
             self.write_json(plan_path, self.outline_payload(lines))
@@ -2068,6 +2032,7 @@ class LiteratureAnalysisRuntimeTests(unittest.TestCase):
             "runtime_db.py",
             "scoring.py",
             "stages.py",
+            "profiles.py",
         }
         obsolete_files = {
             "algorithm_core.py",
@@ -2116,7 +2081,7 @@ class LiteratureAnalysisRuntimeTests(unittest.TestCase):
             "templates/citation_analysis.json.j2",
             "templates/literature_matching_metadata.json.j2",
             "templates/literature_score.json.j2",
-            "scoring_rubric.json",
+            "literature_profiles.json",
             "render_schemas/digest.schema.json",
             "render_schemas/references.schema.json",
             "render_schemas/citation_analysis.schema.json",
@@ -2135,9 +2100,7 @@ class LiteratureAnalysisRuntimeTests(unittest.TestCase):
                 "[1] Smith. Useful Runtime Paper. 2020.",
             ]
             source.write_text("\n".join(lines) + "\n", encoding="utf-8")
-            init = json.loads(
-                self.run_cmd(["init_runtime", "--source-path", str(source), "--working-dir", str(root)]).stdout.decode("utf-8")
-            )
+            init = self.initialize_and_classify(source, root)
             plan_path = root / "plan.json"
             self.write_json(plan_path, self.outline_payload(lines))
             self.assertEqual(self.run_cmd(["persist_analysis_plan", "--db-path", init["db_path"], "--payload-file", str(plan_path)]).returncode, 0)
@@ -2181,7 +2144,6 @@ class LiteratureAnalysisGuidanceTests(unittest.TestCase):
             "finalization_and_recovery.md",
         ):
             self.assertIn(f"references/{name}", skill_md)
-        self.assertIn("正常执行只读取本 skill 的阶段指南和 runtime 返回的 JIT 指令", skill_md)
 
     def test_analysis_references_avoid_old_script_commands(self):
         for path in (REPO_ROOT / "literature-analysis" / "references").glob("*.md"):

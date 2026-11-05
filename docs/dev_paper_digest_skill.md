@@ -1,126 +1,136 @@
-# Codex Skill: Paper Digest + References + Citation Analysis
+# Development Guide: literature-analysis And literature-digest
 
-`literature-digest` 是一个后台自动化 skill。它读取本地论文源文件，输出：
+本仓库包含两个 skill：`literature-analysis` 是 SQLite runtime 驱动的完整分析路径，`literature-digest` 是独立的 digest-only 生成路径。两者共享同一套 profile 语义，但不共享 runtime 代码。
 
-- `digest.md`
-- `references.json`
-- `citation_analysis.json`
-- `citation_analysis.md`
+## Repository Layout
 
-stdout 只返回一个 JSON 对象，主路径字段保持稳定，`citation_analysis_report_path` 为可选字段。
+```
+literature-analysis/
+  SKILL.md                     agent-facing 主路径契约
+  references/                  阶段指南（source/plan、digest、scoring、references、citation、finalization）
+  scripts/run_analysis.py      唯一 CLI 入口
+  scripts/analysis_runtime/    runtime 实现
+  assets/                      templates、render schemas、profile catalogue、input/output schema
+literature-digest/
+  SKILL.md                     digest-only 主路径契约
+  scripts/run_digest.py        normalize / render 两段式 CLI
+  assets/                      templates、profile projection
+scripts/sync_literature_profiles.py   profile catalogue 投影与校验
+```
 
-## Runtime Architecture
+## literature-analysis Runtime
 
-当前实现采用 SQLite + gate runtime：
+### CLI
 
-- SQLite 是唯一过程真源：`<cwd>/.literature_digest_tmp/literature_digest.db`
-- 所有中间结果先写库
-- 不保留中间 JSON/MD 文件作为过程真源
-- `scripts/gate_runtime.py` 是唯一合法 `next_action` 来源
-- `scripts/stage_runtime.py` 是唯一阶段动作入口
-- `scripts/runtime_db.py` 是唯一 DB 访问层与 render-context helper
+```bash
+python scripts/run_analysis.py init_runtime --source-path <path> --language <lang> [--score-only]
+python scripts/run_analysis.py persist_literature_classification --db-path <db> --payload-file <file>
+python scripts/run_analysis.py persist_analysis_plan --db-path <db> --payload-file <file>
+python scripts/run_analysis.py persist_digest --db-path <db> --payload-file <file>
+python scripts/run_analysis.py persist_literature_score --db-path <db> [--payload-file <file>]
+python scripts/run_analysis.py persist_references --db-path <db> [--payload-file <file>]
+python scripts/run_analysis.py persist_citation_analysis --db-path <db> [--payload-file <file>]
+python scripts/run_analysis.py finalize_outputs --db-path <db>
+python scripts/run_analysis.py status --db-path <db>
+```
 
-状态机阶段固定为：
+从 repo 根目录调用时使用 `python literature-analysis/scripts/run_analysis.py`。首个脚本调用前先执行 `pwd`。
 
-- `stage_0_bootstrap`
-- `stage_1_normalize_source`
-- `stage_2_outline_and_scopes`
-- `stage_3_digest`
-- `stage_4_references`
-- `stage_5_citation`
-- `stage_6_render_and_validate`
-- `stage_7_completed`
+### Modules
 
-## Skill Contract Layout
+- `runtime.py`：运行路径固化、DB bootstrap、模板与 profile catalogue 快照、source normalization 入口。
+- `runtime_db.py`：SQLite schema、表级持久化、render context 构建、artifact registry。
+- `stages.py`：agent-facing 阶段封装与模式约束。
+- `profiles.py`：classification 校验、有效 profile 选择、rubric resolution、digest headings。
+- `scoring.py`：review form 生成与校验、evidence 定位、N/A 归一化、聚合计算与 score 渲染。
+- `references.py` / `citations.py`：reference 与 citation 的确定性预处理、workset 与语义持久化。
+- `deterministic_core.py`：payload 校验与渲染辅助。
+- `gate_contract.py`：`status` 的 `next_action`、prerequisites、instruction refs 与 payload shape。
 
-文档分层如下：
+### SQLite As Process Truth
 
-- `literature-digest/SKILL.md`
-  - 精简但完整的主路径执行说明、项目统一参数词表、状态机、gate 纪律、LLM/脚本边界与公开输出约束
-- `literature-digest/references/step_*.md`
-  - 分阶段执行说明，只描述当前有效运行时结构与操作细则；按 gate `instruction_refs` 按需读取
-- `literature-digest/references/sql_playbook.md`
-  - SQL 模式与表职责
-- `literature-digest/references/gate_runtime_interface.md`
-  - `gate_runtime.py` 的 CLI 与 stdout payload 契约
-- `literature-digest/references/stage_runtime_interface.md`
-  - `stage_runtime.py` 的 subcommand 与输入输出接口
-- `literature-digest/references/bibliography_formats.md`
-  - references 体例判断与抽取启发
+DB 位于 `<working_dir>/.literature_analysis_tmp/literature_analysis.db`。关键表：
 
-gate payload 会显式返回：
+- `runtime_inputs`、`source_documents`、`workflow_state`：固化输入、normalized source 与当前动作。
+- `action_receipts`：已完成动作；`artifact_registry`：已登记公开产物。
+- `outline_nodes`、`section_scopes`、`literature_matching_metadata`：analysis plan 结果。
+- `literature_classification`：单行状态，保存 classification、有效 profile、resolved rubric 与 source-hash 快照。
+- `digest_slots`、`digest_section_summaries`、`literature_score`：digest 与评分语义结果。
+- `reference_*`、`citation_*`：reference/citation workset、review 与语义结果。
+- `runtime_warnings`、`runtime_errors`：可审计的 warning 与结构化错误。
 
-- `instruction_refs`
-- `sql_examples`
+中间 JSON/Markdown 是审阅副产物，不是过程真源。
 
-因此 agent 以 `SKILL.md` 为主路径入口，先使用其中的统一参数词表理解脚本参数与 payload，再在当前阶段需要更多细则时，按 gate 指向的外置文档按需读取。
+### Classification And Profile Snapshot
 
-## Rendering System
+`init_runtime` 把包内 `assets/literature_profiles.json` 复制成 runtime catalogue snapshot，并记录 `literature_profiles_path`。classification 阶段：
 
-最终产物通过模板系统生成：
+- 校验 `disciplines`、`profile_id`、`confidence`、`reason`。
+- `confidence=low` 时 effective profile 为 `general` 并记录 warning。
+- 把 effective profile 与 resolved rubric 写入 `literature_classification`。
+- 写 `scoring_rubric_path` 作为审计镜像；评分表单与渲染读取 SQLite `literature_classification` 里的 rubric 快照。
 
-- 模板位于 `literature-digest/assets/templates/`
-- render context schema 位于 `literature-digest/assets/render_schemas/`
+相同分类重复提交幂等；分类或 source 变化会清理依赖表、receipts 与 artifact registry，再按运行模式回到 plan 或 scoring。
 
-render 过程固定为：
+### Workflow Order
 
-1. 从 DB 读取数据并组装 render context
-2. 用 `jsonschema` 校验 render context
-3. 用 `jinja2` 渲染最终文件
-4. 对 JSON 产物重新 parse 校验
-5. 把公开产物登记到 `artifact_registry`
+`status` 是当前动作的依据：
 
-其中：
+```
+init_runtime
+  -> persist_literature_classification
+     -> persist_analysis_plan      (normal mode)
+        -> persist_digest
+           -> persist_literature_score
+              -> persist_references
+                 -> persist_citation_analysis
+                    -> final render
+```
 
-- digest 最终 Markdown 由 `digest_slots + digest_section_summaries` 渲染
-- citation report 不再由 LLM 直写；`citation_analysis.json.summary` 来自 `citation_summary`，`citation_analysis.json.report_md` 与 `citation_analysis.md` 都由 renderer 从 `citation_summary + citation_items + citation_unmapped_mentions + citation_scope` 派生
+`score_only=true` 时 classification 之后直接 `persist_literature_score`。classification 是所有后续动作的前置条件，status 与实际 stage 都会阻止跳过。
 
-## Runtime Layers
+### Rendering
 
-当前运行时按三层组织：
+- 模板：`assets/templates/`；render context schema：`assets/render_schemas/`。
+- digest context 含 `digest_slots`、`digest_sections`、`section_summaries` 与固定标题；标题来自 persisted profile，非 zh/en 语言使用 `digest_heading_translations`。
+- score context 来自 `literature_score` 与 SQLite rubric snapshot，产物 schema 为 `literature_score.v2`；`dimensions` 固定 6 项，权重顺序统一为 25/20/15/15/15/10，最后一项为 `writing_quality`。
+- 渲染后校验 schema、登记 `artifact_registry`，并把 stdout JSON 镜像写入 `result_json_path`。
 
-- `scripts/gate_runtime.py`
-  - 读取 `workflow_state`
-  - 生成 `next_action`、`instruction_refs`、`sql_examples`
-- `scripts/stage_runtime.py`
-  - 执行 `bootstrap_runtime_db`、`normalize_source`、`persist_outline_and_scopes`、`persist_digest`
-  - 执行 `persist_references`、`prepare_citation_workset`、`persist_citation_semantics`、`persist_citation_summary`
-  - 执行 `render_and_validate`
-- `scripts/runtime_db.py`
-  - 负责 schema 初始化、表级持久化、render context 构建、artifact registry 访问
+## literature-digest Runtime
 
-约束：
+```bash
+python scripts/run_digest.py --mode normalize --source-path <path>
+python scripts/run_digest.py --mode render --source-path <path> --language <lang> --payload-file <file>
+```
 
-- `citation_analysis.md` 必须与 `citation_analysis.json.report_md` 完全一致
-- `citation_analysis.json` 必须包含顶层 `summary`
-- `references.json` 的每个 item 至少含 `author/title/year/raw/confidence`
-- 前序阶段一旦把决策写入 DB，后续主路径不得再通过 CLI / JSON 重新指定它
+- normalize 负责输入探测、PDF/LaTeX 标准化与 input hash。
+- render 负责 classification 校验、profile 选择、标题选择、模板渲染与写出 `digest.md`。
+- 脚本不生成摘要，不做关键词分类，不调用外部模型 API。
+- profile 定义来自包内 `literature-digest/assets/literature_profiles.json`，该 skill 单独安装时即可运行。
 
-## Output Contract
+### Profile Catalogue And Projection
 
-stdout 必选字段：
+- canonical catalogue 是 `literature-analysis/assets/literature_profiles.json`，定义八个 profile 的描述、digest headings、每个 profile 的固定六维 rubric 与统一权重。digest-only 使用其投影：
 
-- `digest_path`
-- `references_path`
-- `citation_analysis_path`
-- `provenance.generated_at`
-- `provenance.input_hash`
-- `provenance.model`
-- `warnings`
-- `error`
+```bash
+python scripts/sync_literature_profiles.py --check
+```
 
-stdout 可选字段：
+`--check` 只比较语义 JSON 并在漂移时返回非零，不写文件；不带参数则重新生成投影。
 
-- `citation_analysis_report_path`
+## Output Contracts
 
-## Notes For Future Changes
+literature-analysis 成功 stdout：`digest_path`、`references_path`、`citation_analysis_path`、`literature_matching_metadata_path`、`literature_score_path`、provenance、warnings、error；可选 `citation_analysis_report_path` 与 `representative_image`。
 
-- 如果新增阶段或子流水线，必须同时更新：
-  - `gate_runtime.py` 的 `instruction_refs`
-  - `gate_runtime.py` 的 `sql_examples`
-  - 对应 `references/step_*.md`
-- 如果调整最终产物结构，必须同时更新：
-  - `assets/templates/*`
-  - `assets/render_schemas/*`
-  - `stage_runtime.py`
-  - 相应测试
+literature-digest 成功 stdout：`digest_path`、provenance、warnings、error。
+
+两者的公开产物路径都必须是绝对路径；固定文件名保持稳定。
+
+## Change Checklist
+
+改动阶段或公开结构时同步更新：
+
+- `SKILL.md` 主路径与对应 `references/` 指南。
+- `assets/templates/` 与 `assets/render_schemas/`。
+- profile catalogue 与 digest-only 投影（运行 `--check`）。
+- 相关测试。
