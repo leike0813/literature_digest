@@ -129,34 +129,20 @@ stdout JSON 可选包含：
 - score-only 成功时，除 `literature_score_path` 外的公开产物路径为空字符串，且不输出 `citation_analysis_report_path`。
 - `citation_analysis` 的分析范围由当前 workflow 中持久化的 `citation_scope` 决定。
 
-`references_path` 指向的 JSON 数组中，每条 reference item 必须包含：
+`references_path` 指向 canonical `source_reference_artifact.v1` 对象：顶层为 `{schema, references}`，每条 reference 含：
 
-- `author: string[]`
-- `title: string`
-- `year: number|null`
-- `raw: string`
-- `confidence: number`
+- `sourceReferenceId: string`：runtime 持久化的 opaque identity，同一存续 reference 行在重提、finalize 和 DB 重开后不变。
+- `extraction: {raw: string, confidence: number|null} | null`
+- `bibliography`：必填 `title: string`、`authors: string[]`、`year: integer|null`；可选 rich 字段为 `publicationTitle`、`conferenceName`、`university`、`archiveID`、`volume`、`issue`、`pages`、`place`、`numPages`、`publisher`、`itemType`、`date`。
+- `matching`：只包含确有证据的 `DOI`、`url`、`ISBN`、`ISSN`、`citekey`；缺失允许，不从编号补 `citekey`。
 
-扩展字段可尽量提取，缺失允许，例如：
-
-- `DOI`
-- `url`
-- `arxiv`
-- `publicationTitle`
-- `pages`
-- `volume`
-- `issue`
-- `itemType`
-- `creators`
-- `date`
-- `ISBN`
-- `ISSN`
-- `publisher`
-- `place`
+`citation_analysis_path` 指向 canonical `citation_analysis_artifact.v1` 对象，顶层为 `{schema, meta, summary, timeline, items, unresolved}`。`items[].sourceReferenceId` 与 `timeline` 的 `sourceReferenceIds` 必须引用同一 References ID 集合；`items[].mentions` 与 `unresolved` 的 `mention_id` 不重复且并集等于所有已过滤 mention 集合；缺 semantic review 的已映射 mention 以 `reason="semantic_review_missing"` 留在 `unresolved`。
 
 不输出字段：
 
-- `citationKey`
+- `citationKey`；`citekey` 只在 `matching.citekey` 有证据时出现。
+- 内部 `ref_index`、workset key 与 parse/debug 字段。
+- `citation_analysis.json` 中不嵌入 `report_md`；`citation_analysis.md` 是独立派生报告。
 
 ### `literature-digest`
 

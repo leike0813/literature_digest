@@ -11,10 +11,13 @@ import unittest
 from argparse import Namespace
 from pathlib import Path
 
+from jsonschema import validate
+
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 RUN_ANALYSIS = REPO_ROOT / "literature-analysis" / "scripts" / "run_analysis.py"
 ANALYSIS_SCRIPTS = REPO_ROOT / "literature-analysis" / "scripts"
+RENDER_SCHEMAS = REPO_ROOT / "literature-analysis" / "assets" / "render_schemas"
 STAGE_RUNTIME_MODULE = "analysis_runtime.deterministic_core"
 sys.dont_write_bytecode = True
 
@@ -210,6 +213,40 @@ class LiteratureAnalysisRuntimeTests(unittest.TestCase):
 
     def read_json(self, path_value: str) -> dict:
         return json.loads(Path(path_value).read_text(encoding="utf-8"))
+
+    def assert_canonical_public_artifacts(self, payload: dict) -> tuple[dict, dict]:
+        references = self.read_json(payload["references_path"])
+        citation = self.read_json(payload["citation_analysis_path"])
+        matching = self.read_json(payload["literature_matching_metadata_path"])
+        validate(instance=references, schema=self.read_json(str(RENDER_SCHEMAS / "references.schema.json")))
+        validate(instance=citation, schema=self.read_json(str(RENDER_SCHEMAS / "citation_analysis.schema.json")))
+        validate(
+            instance=matching,
+            schema=self.read_json(str(RENDER_SCHEMAS / "literature_matching_metadata.schema.json")),
+        )
+        self.assertEqual(matching["schema"], "literature_matching_metadata.v1")
+        self.assertEqual(references["schema"], "source_reference_artifact.v1")
+        self.assertEqual(citation["schema"], "citation_analysis_artifact.v1")
+        reference_ids = [reference["sourceReferenceId"] for reference in references["references"]]
+        self.assertEqual(len(reference_ids), len(set(reference_ids)))
+        item_ids = [item["sourceReferenceId"] for item in citation["items"]]
+        self.assertTrue(set(item_ids).issubset(set(reference_ids)))
+        for bucket in citation["timeline"].values():
+            self.assertTrue(set(bucket["sourceReferenceIds"]).issubset(set(item_ids)))
+        self.assertNotIn("report_md", citation)
+        for item in citation["items"]:
+            self.assertNotIn("ref_index", item)
+            self.assertNotIn("reference", item)
+        return references, citation
+
+    def assert_mentions_preserved_once(self, db_path: str, citation: dict) -> set[str]:
+        with sqlite3.connect(db_path) as connection:
+            expected = {str(row[0]) for row in connection.execute("SELECT mention_id FROM citation_mentions")}
+        mention_ids = [mention["mention_id"] for item in citation["items"] for mention in item["mentions"]]
+        mention_ids.extend(mention["mention_id"] for mention in citation["unresolved"])
+        self.assertEqual(len(mention_ids), len(set(mention_ids)))
+        self.assertEqual(set(mention_ids), expected)
+        return expected
 
     def reference_packages_from_payload(self, payload: dict) -> list[dict]:
         packages: list[dict] = []
@@ -703,10 +740,12 @@ class LiteratureAnalysisRuntimeTests(unittest.TestCase):
             final = self.run_cmd(["persist_citation_analysis", "--db-path", db_path, "--payload-file", str(citation_path)])
             self.assertEqual(final.returncode, 0, final.stderr.decode("utf-8", errors="replace"))
             public_payload = json.loads(final.stdout.decode("utf-8"))
-            public_refs = json.loads(Path(public_payload["references_path"]).read_text(encoding="utf-8"))
-            self.assertEqual(public_refs[0]["title"], "A Complete API Reference")
-            self.assertNotIn("resolution_source", public_refs[0])
-            self.assertFalse(any(key.startswith("reference_api_") for key in public_refs[0]))
+            references_artifact, citation_artifact = self.assert_canonical_public_artifacts(public_payload)
+            public_reference = references_artifact["references"][0]
+            self.assertEqual(public_reference["bibliography"]["title"], "A Complete API Reference")
+            self.assertEqual(citation_artifact["items"], [])
+            self.assertNotIn("resolution_source", public_reference)
+            self.assertFalse(any(key.startswith("reference_api_") for key in public_reference))
 
     def test_reference_api_hard_quality_result_remains_in_local_review(self):
         with tempfile.TemporaryDirectory() as td:
@@ -757,7 +796,7 @@ class LiteratureAnalysisRuntimeTests(unittest.TestCase):
             source = root / "paper.md"
             lines = [
                 "# Introduction",
-                "Prior work [1] is relevant to this runtime.",
+                "Prior work [1] and an unknown [99] are relevant to this runtime.",
                 "# References",
                 "[1] Smith. Useful Runtime Paper. 2020.",
             ]
@@ -865,10 +904,36 @@ class LiteratureAnalysisRuntimeTests(unittest.TestCase):
                 self.assertIn(key, payload)
                 self.assertTrue(Path(payload[key]).exists(), key)
             self.assertEqual(payload["error"], {})
-            public_refs = json.loads(Path(payload["references_path"]).read_text(encoding="utf-8"))
-            self.assertNotIn("selected_pattern", public_refs[0])
-            self.assertNotIn("pattern_candidate", public_refs[0])
-            self.assertNotIn("entry_index", public_refs[0])
+            references, citation = self.assert_canonical_public_artifacts(payload)
+            reference = references["references"][0]
+            reference_id = reference["sourceReferenceId"]
+            self.assertIsInstance(reference["extraction"]["raw"], str)
+            self.assertTrue(reference["extraction"]["raw"])
+            self.assertIsInstance(reference["extraction"]["confidence"], (int, float))
+            self.assertEqual(reference["bibliography"]["title"], "Useful Runtime Paper")
+            self.assertEqual(reference["matching"], {})
+            self.assertFalse({"ref_index", "entry_index", "selected_pattern", "pattern_candidate"} & set(reference))
+
+            self.assertEqual(len(citation["items"]), 1)
+            self.assertEqual(citation["items"][0]["sourceReferenceId"], reference_id)
+            self.assertEqual(citation["items"][0]["summary"], "The cited work motivates the runtime wrapper.")
+            self.assertEqual([mention["marker"] for mention in citation["items"][0]["mentions"]], ["[1]"])
+            self.assertEqual(citation["timeline"]["early"]["sourceReferenceIds"], [reference_id])
+            self.assertEqual(citation["timeline"]["mid"]["sourceReferenceIds"], [])
+            self.assertEqual(citation["timeline"]["recent"]["sourceReferenceIds"], [])
+
+            unresolved = citation["unresolved"]
+            self.assertEqual([mention["marker"] for mention in unresolved], ["[99]"])
+            unknown_mention = unresolved[0]
+            self.assertEqual(unknown_mention["line_start"], 2)
+            self.assertEqual(unknown_mention["line_end"], 2)
+            self.assertEqual(
+                unknown_mention["snippet"],
+                "Prior work [1] and an unknown [99] are relevant to this runtime.",
+            )
+            self.assertIsNone(unknown_mention["reason"])
+            self.assert_mentions_preserved_once(db_path, citation)
+
             audit_path = Path(db_path).parent / "reference_parse_audit.json"
             self.assertTrue(audit_path.exists())
             audit_payload = json.loads(audit_path.read_text(encoding="utf-8"))
@@ -1677,10 +1742,14 @@ class LiteratureAnalysisRuntimeTests(unittest.TestCase):
             final = self.run_cmd(["persist_citation_analysis", "--db-path", db_path, "--payload-file", str(good_path)])
             self.assertEqual(final.returncode, 0, final.stderr.decode("utf-8", errors="replace"))
             response = json.loads(final.stdout.decode("utf-8"))
-            citation_json = json.loads(Path(response["citation_analysis_path"]).read_text(encoding="utf-8"))
-            self.assertEqual(citation_json["timeline"]["early"]["ref_indexes"], [0])
-            self.assertEqual(citation_json["timeline"]["mid"]["ref_indexes"], [])
-            self.assertEqual(citation_json["timeline"]["recent"]["ref_indexes"], [])
+            references, citation_json = self.assert_canonical_public_artifacts(response)
+            reference_id = references["references"][0]["sourceReferenceId"]
+            self.assertEqual(citation_json["timeline"]["early"]["sourceReferenceIds"], [reference_id])
+            self.assertEqual(citation_json["timeline"]["mid"]["sourceReferenceIds"], [])
+            self.assertEqual(citation_json["timeline"]["recent"]["sourceReferenceIds"], [])
+            self.assertEqual(citation_json["items"][0]["sourceReferenceId"], reference_id)
+            self.assertEqual(citation_json["unresolved"], [])
+            self.assert_mentions_preserved_once(db_path, citation_json)
 
     def test_citation_analysis_accepts_partial_empty_and_duplicate_reviews(self):
         with tempfile.TemporaryDirectory() as td:
@@ -1752,7 +1821,7 @@ class LiteratureAnalysisRuntimeTests(unittest.TestCase):
             self.assertEqual(response["error"], {})
             self.assertTrue(any("citation_duplicate_reviews_merged" in warning for warning in response["warnings"]))
             self.assertTrue(any("citation_reviews_partial" in warning for warning in response["warnings"]))
-            citation_json = json.loads(Path(response["citation_analysis_path"]).read_text(encoding="utf-8"))
+            references, citation_json = self.assert_canonical_public_artifacts(response)
             self.assertEqual(citation_json["summary"], "")
             self.assertEqual(len(citation_json["items"]), 1)
             item = citation_json["items"][0]
@@ -1760,6 +1829,25 @@ class LiteratureAnalysisRuntimeTests(unittest.TestCase):
             self.assertEqual(item["summary"], "")
             self.assertEqual(item["keywords"], ["alpha", "beta"])
             self.assertEqual(citation_json["timeline"]["early"]["summary"], "")
+            self.assertEqual(citation_json["timeline"]["early"]["sourceReferenceIds"], [item["sourceReferenceId"]])
+            self.assertEqual(citation_json["timeline"]["mid"]["sourceReferenceIds"], [])
+            self.assertEqual(citation_json["timeline"]["recent"]["sourceReferenceIds"], [])
+
+            expected_mentions = self.assert_mentions_preserved_once(db_path, citation_json)
+            reviewed_mentions = {mention["mention_id"] for mention in item["mentions"]}
+            missing_review_mentions = [
+                mention for mention in citation_json["unresolved"] if mention["mention_id"] not in reviewed_mentions
+            ]
+            self.assertTrue(missing_review_mentions)
+            self.assertEqual(
+                {mention["mention_id"] for mention in missing_review_mentions},
+                expected_mentions - reviewed_mentions,
+            )
+            self.assertEqual({mention["reason"] for mention in missing_review_mentions}, {"semantic_review_missing"})
+            for mention in missing_review_mentions:
+                self.assertTrue(mention["marker"])
+                self.assertIsInstance(mention["line_start"], int)
+                self.assertTrue(mention["snippet"])
 
     def test_citation_workset_maps_alpha_citation_labels(self):
         runtime = load_deterministic_core_module()
@@ -1960,13 +2048,16 @@ class LiteratureAnalysisRuntimeTests(unittest.TestCase):
             self.assertEqual(payload["error"], {})
             for key in ("digest_path", "references_path", "citation_analysis_path", "literature_matching_metadata_path"):
                 self.assertTrue(Path(payload[key]).exists(), key)
-            citation_json = json.loads(Path(payload["citation_analysis_path"]).read_text(encoding="utf-8"))
+            _, citation_json = self.assert_canonical_public_artifacts(payload)
             self.assertEqual(citation_json["items"], [])
+            self.assertEqual(citation_json["unresolved"], [])
             self.assertEqual(citation_json["summary"], "")
             timeline = citation_json["timeline"]
             self.assertEqual(sorted(timeline), ["early", "mid", "recent"])
             self.assertEqual(timeline["early"]["summary"], "")
-            self.assertEqual(timeline["early"]["ref_indexes"], [])
+            self.assertEqual(timeline["early"]["sourceReferenceIds"], [])
+            self.assertEqual(timeline["mid"]["sourceReferenceIds"], [])
+            self.assertEqual(timeline["recent"]["sourceReferenceIds"], [])
 
     def test_empty_citation_payload_before_prepare_still_fails(self):
         with tempfile.TemporaryDirectory() as td:
@@ -2085,6 +2176,7 @@ class LiteratureAnalysisRuntimeTests(unittest.TestCase):
             "render_schemas/digest.schema.json",
             "render_schemas/references.schema.json",
             "render_schemas/citation_analysis.schema.json",
+            "render_schemas/literature_matching_metadata.schema.json",
             "render_schemas/literature_score.schema.json",
         ):
             self.assertTrue((assets / relative_path).exists(), relative_path)

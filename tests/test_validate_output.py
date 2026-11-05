@@ -25,6 +25,93 @@ def load_runtime_db_module():
     return module
 
 
+def canonical_mention(
+    mention_id: str = "m00001",
+    *,
+    marker: str = "[1]",
+    style: str = "numeric",
+    reason: str | None = None,
+    unresolved: bool = False,
+) -> dict:
+    mention = {
+        "mention_id": mention_id,
+        "marker": marker,
+        "style": style,
+        "line_start": 2,
+        "line_end": 2,
+        "snippet": "x [1]",
+        "ref_number_hint": 1 if style == "numeric" else None,
+        "year_hint": None,
+        "surname_hint": None,
+        "citation_label_hint": None,
+        "citekey_hint": None,
+    }
+    if unresolved:
+        mention["reason"] = reason
+    return mention
+
+
+def canonical_reference(source_id: str = "reference-1") -> dict:
+    return {
+        "sourceReferenceId": source_id,
+        "extraction": {"raw": "[1] Smith, 2020.", "confidence": 0.8},
+        "bibliography": {"title": "A", "authors": ["Smith"], "year": 2020},
+        "matching": {},
+    }
+
+
+def canonical_references(*source_ids: str) -> dict:
+    return {
+        "schema": "source_reference_artifact.v1",
+        "references": [canonical_reference(source_id) for source_id in (source_ids or ("reference-1",))],
+    }
+
+
+def canonical_citation_item(reference_id: str = "reference-1", *, mentions: list[dict] | None = None) -> dict:
+    return {
+        "sourceReferenceId": reference_id,
+        "function": "background",
+        "role_in_context": None,
+        "topic": "topic",
+        "usage": None,
+        "keywords": [],
+        "summary": "summary",
+        "key_reference_reason": None,
+        "confidence": 0.9,
+        "mentions": [canonical_mention()] if mentions is None else mentions,
+    }
+
+
+def canonical_citation(
+    *,
+    items: list[dict] | None = None,
+    unresolved: list[dict] | None = None,
+    timeline: dict | None = None,
+) -> dict:
+    return {
+        "schema": "citation_analysis_artifact.v1",
+        "meta": {
+            "language": "zh-CN",
+            "scope": {"section_title": "Introduction", "line_start": 1, "line_end": 5},
+            "scope_source": None,
+            "scope_decision": {
+                "selection_reason": None,
+                "covered_sections": [],
+                "fallback_from": None,
+                "fallback_reason": None,
+            },
+            "mapping_reliability": "normal",
+            "reference_extraction": {"status": "completed"},
+        },
+        "summary": "global citation summary",
+        "timeline": timeline
+        if timeline is not None
+        else {name: {"summary": "", "sourceReferenceIds": []} for name in ("early", "mid", "recent")},
+        "items": [canonical_citation_item()] if items is None else items,
+        "unresolved": [] if unresolved is None else unresolved,
+    }
+
+
 class ValidateOutputTests(unittest.TestCase):
     def run_validate(
         self,
@@ -34,6 +121,7 @@ class ValidateOutputTests(unittest.TestCase):
         source_path: Path | None = None,
         preprocess_artifact: Path | None = None,
         db_path: Path | None = None,
+        out_dir: Path | None = None,
     ) -> subprocess.CompletedProcess:
         args = [sys.executable, "-m", STAGE_RUNTIME_MODULE, "render_and_validate", "--mode", mode]
         if source_path is not None:
@@ -42,6 +130,8 @@ class ValidateOutputTests(unittest.TestCase):
             args += ["--preprocess-artifact", str(preprocess_artifact)]
         if db_path is not None:
             args += ["--db-path", str(db_path)]
+        if out_dir is not None:
+            args += ["--out-dir", str(out_dir)]
         return subprocess.run(
             args,
             input=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
@@ -101,42 +191,102 @@ class ValidateOutputTests(unittest.TestCase):
             )
         validate(self._public_payload({**base_selected, "source_kind": "pdf_figure_caption", "page_hint": 4}), schema)
 
-    def test_fix_migrates_old_fields_and_fills_required(self):
-        with tempfile.TemporaryDirectory() as td:
-            md_path = Path(td) / "paper.md"
-            md_path.write_text("# Title\n\nReferences\n[1] Smith, 2020.\n", encoding="utf-8")
-
-            old = {
-                "digest": {"md": "## TL;DR\n..."},
-                "references": {"items": [{"raw": "x", "doi": "10.1234/x"}]},
-                "citation_analysis": {
-                    "meta": {
-                        "language": "zh-CN",
-                        "scope": {"section_title": "Introduction", "line_start": 1, "line_end": 2},
-                    },
-                    "summary": "global citation summary",
-                    "items": [],
-                    "unmapped_mentions": [],
-                    "report_md": "## Introduction 引文综述线索\n",
+    def test_fix_rejects_noncanonical_artifacts_before_writing(self):
+        cases = {
+            "bare_references_array": (
+                {"references": [{"raw": "[1] Smith", "DOI": "10.1234/x"}]},
+                "invalid_reference_artifact",
+            ),
+            "reference_without_identity": (
+                {
+                    "references": {
+                        "schema": "source_reference_artifact.v1",
+                        "references": [
+                            {
+                                "extraction": {"raw": "[1] Smith", "confidence": 0.8},
+                                "bibliography": {"title": "A", "authors": ["Smith"], "year": 2020},
+                                "matching": {},
+                            }
+                        ],
+                    }
                 },
-                "provenance": {"generated_at": "2026-01-17T12:34:56Z", "input_hash": "", "model": "gpt-5.2"},
-                "warnings": [],
-                "error": {},
-            }
+                "invalid_reference_artifact",
+            ),
+            "references_null": ({"references": None}, "invalid_reference_artifact"),
+            "wrapped_matching_metadata": (
+                {
+                    "references": canonical_references(),
+                    "citation_analysis": canonical_citation(),
+                    "literature_matching_metadata": {
+                        "literature_matching_metadata": {
+                            "schema": "literature_matching_metadata.v1",
+                            "key_terms": [],
+                            "methods": [],
+                            "problems": [],
+                            "datasets": [],
+                            "exclude_terms": [],
+                        }
+                    },
+                },
+                "citation_report_failed",
+            ),
+            "legacy_citation_shape": (
+                {
+                    "citation_analysis": {
+                        "meta": {
+                            "language": "zh-CN",
+                            "scope": {"section_title": "Introduction", "line_start": 1, "line_end": 2},
+                        },
+                        "summary": "",
+                        "items": [],
+                        "unmapped_mentions": [],
+                        "report_md": "",
+                    }
+                },
+                "invalid_citation_artifact",
+            ),
+        }
+        for label, (candidate, expected_code) in cases.items():
+            with self.subTest(case=label), tempfile.TemporaryDirectory() as td:
+                out_dir = Path(td) / "artifacts"
+                out_dir.mkdir()
+                existing_references = out_dir / "references.json"
+                existing_citation = out_dir / "citation_analysis.json"
+                existing_references.write_text("keep references", encoding="utf-8")
+                existing_citation.write_text("keep citation", encoding="utf-8")
 
-            p = self.run_validate("fix", old, source_path=md_path)
-            self.assertEqual(p.returncode, 0, p.stderr.decode("utf-8", errors="replace"))
+                p = self.run_validate("fix", candidate, out_dir=out_dir)
+                self.assertEqual(p.returncode, 2, p.stdout.decode("utf-8", errors="replace"))
+                payload = json.loads(p.stdout.decode("utf-8"))
+                self.assertEqual(payload["error"]["code"], expected_code)
+                self.assertEqual(existing_references.read_text(encoding="utf-8"), "keep references")
+                self.assertEqual(existing_citation.read_text(encoding="utf-8"), "keep citation")
+                self.assertEqual(
+                    sorted(path.name for path in out_dir.iterdir()),
+                    ["citation_analysis.json", "references.json"],
+                )
+
+    def test_fix_preserves_valid_canonical_artifacts(self):
+        references = canonical_references("reference-1")
+        citation = canonical_citation()
+        with tempfile.TemporaryDirectory() as td:
+            out_dir = Path(td) / "artifacts"
+            p = self.run_validate(
+                "fix",
+                {
+                    "references": references,
+                    "citation_analysis": citation,
+                    "digest": {"md": "## TL;DR\nbody\n"},
+                    "error": {},
+                },
+                out_dir=out_dir,
+            )
+            self.assertEqual(p.returncode, 0, p.stdout.decode("utf-8", errors="replace"))
             fixed = json.loads(p.stdout.decode("utf-8"))
-
-            self.assertTrue(Path(fixed["digest_path"]).exists())
-            self.assertTrue(Path(fixed["references_path"]).exists())
-            self.assertTrue(Path(fixed["citation_analysis_path"]).exists())
-            self.assertTrue(Path(fixed["literature_matching_metadata_path"]).exists())
-            self.assertTrue(Path(fixed["citation_analysis_report_path"]).exists())
-            refs = json.loads(Path(fixed["references_path"]).read_text(encoding="utf-8"))
-            self.assertEqual(refs[0]["DOI"], "10.1234/x")
             self.assertEqual(fixed["error"], {})
-            self.assertTrue(fixed["provenance"]["input_hash"].startswith("sha256:"))
+            self.assertEqual(json.loads(Path(fixed["references_path"]).read_text(encoding="utf-8")), references)
+            self.assertEqual(json.loads(Path(fixed["citation_analysis_path"]).read_text(encoding="utf-8")), citation)
+            self.assertEqual(fixed["literature_score_path"], "")
 
     def test_check_reports_invalid(self):
         bad = {"digest_path": "", "references_path": "", "citation_analysis_path": ""}
@@ -169,7 +319,6 @@ class ValidateOutputTests(unittest.TestCase):
     def test_check_rejects_invalid_literature_matching_metadata_file(self):
         with tempfile.TemporaryDirectory() as td:
             metadata_path = Path(td) / "literature_matching_metadata.json"
-            metadata_path.write_text(json.dumps({"schema": "v0"}, ensure_ascii=False), encoding="utf-8")
             payload = {
                 "digest_path": "",
                 "references_path": "",
@@ -180,50 +329,35 @@ class ValidateOutputTests(unittest.TestCase):
                 "warnings": [],
                 "error": {},
             }
+            valid = {
+                "schema": "literature_matching_metadata.v1",
+                "key_terms": [], "methods": [], "problems": [], "datasets": [], "exclude_terms": [],
+            }
+            metadata_path.write_text(json.dumps(valid), encoding="utf-8")
+            accepted = self.run_validate("check", payload)
+            self.assertEqual(accepted.returncode, 0, accepted.stdout.decode("utf-8"))
+            self.assertTrue(json.loads(accepted.stdout)["ok"])
+            metadata_path.write_text(json.dumps({**valid, "schema": "v0"}), encoding="utf-8")
             p = self.run_validate("check", payload)
             self.assertEqual(p.returncode, 2)
             report = json.loads(p.stdout.decode("utf-8"))
             self.assertFalse(report["ok"])
-            self.assertTrue(any("literature_matching_metadata.schema" in e for e in report["errors"]))
 
     def test_check_rejects_duplicate_mention_ids(self):
         with tempfile.TemporaryDirectory() as td:
             ca_path = Path(td) / "citation_analysis.json"
-            ca_obj = {
-                "meta": {"language": "zh-CN", "scope": {"section_title": "Introduction", "line_start": 1, "line_end": 5}},
-                "summary": "global citation summary",
-                "items": [
-                    {
-                        "ref_index": 0,
-                        "ref_number": 1,
-                        "reference": {"author": ["Smith"], "title": "A", "year": 2020},
-                        "mentions": [
-                            {
-                                "mention_id": "m00001",
-                                "marker": "[1]",
-                                "style": "numeric",
-                                "line_start": 2,
-                                "line_end": 2,
-                                "snippet": "x [1]",
-                            }
-                        ],
-                        "function": "background",
-                        "summary": "x",
-                        "confidence": 0.9,
-                    }
+            ca_obj = canonical_citation(
+                items=[canonical_citation_item(mentions=[canonical_mention("m00001")])],
+                unresolved=[
+                    canonical_mention(
+                        "m00001",
+                        marker="(Smith, 2020)",
+                        style="author-year",
+                        reason="ambiguous",
+                        unresolved=True,
+                    )
                 ],
-                "unmapped_mentions": [
-                    {
-                        "mention_id": "m00001",
-                        "marker": "(Smith, 2020)",
-                        "style": "author-year",
-                        "line_start": 3,
-                        "line_end": 3,
-                        "snippet": "y",
-                    }
-                ],
-                "report_md": "ok",
-            }
+            )
             ca_path.write_text(json.dumps(ca_obj, ensure_ascii=False), encoding="utf-8")
             payload = {
                 "digest_path": "",
@@ -244,32 +378,10 @@ class ValidateOutputTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             ca_path = Path(td) / "citation_analysis.json"
             preprocess_path = Path(td) / "citation_mentions_export.json"
-            ca_obj = {
-                "meta": {"language": "zh-CN", "scope": {"section_title": "Introduction", "line_start": 1, "line_end": 6}},
-                "summary": "global citation summary",
-                "items": [
-                    {
-                        "ref_index": 0,
-                        "ref_number": 1,
-                        "reference": {"author": ["Smith"], "title": "A", "year": 2020},
-                        "mentions": [
-                            {
-                                "mention_id": "m00001",
-                                "marker": "[1]",
-                                "style": "numeric",
-                                "line_start": 2,
-                                "line_end": 2,
-                                "snippet": "x [1]",
-                            }
-                        ],
-                        "function": "background",
-                        "summary": "x",
-                        "confidence": 0.8,
-                    }
-                ],
-                "unmapped_mentions": [],
-                "report_md": "ok",
-            }
+            ca_obj = canonical_citation(
+                items=[canonical_citation_item(mentions=[canonical_mention("m00001")])],
+                unresolved=[],
+            )
             preprocess_obj = {"stats": {"total_mentions": 2}}
             ca_path.write_text(json.dumps(ca_obj, ensure_ascii=False), encoding="utf-8")
             preprocess_path.write_text(json.dumps(preprocess_obj, ensure_ascii=False), encoding="utf-8")
@@ -287,6 +399,52 @@ class ValidateOutputTests(unittest.TestCase):
             self.assertEqual(p.returncode, 2)
             report = json.loads(p.stdout.decode("utf-8"))
             self.assertTrue(any("mention coverage mismatch" in e for e in report["errors"]))
+
+    def test_check_rejects_citation_reference_link_mismatch(self):
+        cases = {
+            "item": (
+                canonical_references("reference-1"),
+                canonical_citation(items=[canonical_citation_item("missing-reference")], unresolved=[]),
+                "sourceReferenceId",
+            ),
+            "timeline": (
+                canonical_references("reference-1"),
+                canonical_citation(
+                    items=[canonical_citation_item("reference-1", mentions=[])],
+                    unresolved=[],
+                    timeline={
+                        "early": {"summary": "", "sourceReferenceIds": ["missing-reference"]},
+                        "mid": {"summary": "", "sourceReferenceIds": []},
+                        "recent": {"summary": "", "sourceReferenceIds": []},
+                    },
+                ),
+                "timeline",
+            ),
+        }
+        for label, (references, citation, expected_message) in cases.items():
+            with self.subTest(case=label), tempfile.TemporaryDirectory() as td:
+                references_path = Path(td) / "references.json"
+                citation_path = Path(td) / "citation_analysis.json"
+                references_path.write_text(json.dumps(references, ensure_ascii=False), encoding="utf-8")
+                citation_path.write_text(json.dumps(citation, ensure_ascii=False), encoding="utf-8")
+                payload = {
+                    "digest_path": "",
+                    "references_path": str(references_path),
+                    "citation_analysis_path": str(citation_path),
+                    "literature_matching_metadata_path": "",
+                    "literature_score_path": "",
+                    "provenance": {"generated_at": "2026-01-17T12:34:56Z", "input_hash": "sha256:abc", "model": "x"},
+                    "warnings": [],
+                    "error": {},
+                }
+                p = self.run_validate("check", payload)
+                self.assertEqual(p.returncode, 2, p.stdout.decode("utf-8", errors="replace"))
+                report = json.loads(p.stdout.decode("utf-8"))
+                self.assertFalse(report["ok"])
+                self.assertTrue(
+                    any(expected_message in error for error in report["errors"]),
+                    report["errors"],
+                )
 
     def test_check_accepts_stage_error_code_shape(self):
         payload = {
@@ -331,17 +489,8 @@ class ValidateOutputTests(unittest.TestCase):
             out_dir = Path(td) / "artifacts"
             payload = {
                 "digest": {"md": "## TL;DR\n..."},
-                "references": {"items": [{"raw": "x", "doi": "10.1234/x"}]},
-                "citation_analysis": {
-                    "meta": {
-                        "language": "zh-CN",
-                        "scope": {"section_title": "Introduction", "line_start": 1, "line_end": 2},
-                    },
-                    "summary": "global citation summary",
-                    "items": [],
-                    "unmapped_mentions": [],
-                    "report_md": "## Introduction 引文综述线索\n",
-                },
+                "references": canonical_references(),
+                "citation_analysis": canonical_citation(),
                 "provenance": {"generated_at": "2026-01-17T12:34:56Z", "input_hash": "sha256:abc", "model": "x"},
                 "warnings": [],
                 "error": {},
@@ -369,6 +518,14 @@ class ValidateOutputTests(unittest.TestCase):
             self.assertEqual(Path(fixed["references_path"]), out_dir / "references.json")
             self.assertEqual(Path(fixed["citation_analysis_path"]), out_dir / "citation_analysis.json")
             self.assertEqual(Path(fixed["literature_matching_metadata_path"]), out_dir / "literature_matching_metadata.json")
+            self.assertEqual(
+                json.loads(Path(fixed["references_path"]).read_text(encoding="utf-8")),
+                payload["references"],
+            )
+            self.assertEqual(
+                json.loads(Path(fixed["citation_analysis_path"]).read_text(encoding="utf-8")),
+                payload["citation_analysis"],
+            )
 
     def test_check_rejects_db_registry_mismatch(self):
         runtime_db = load_runtime_db_module()
@@ -380,18 +537,12 @@ class ValidateOutputTests(unittest.TestCase):
             citation_path = Path(td) / "citation_analysis.json"
             matching_path = Path(td) / "literature_matching_metadata.json"
             digest_path.write_text("x\n", encoding="utf-8")
-            references_path.write_text("[]", encoding="utf-8")
+            references_path.write_text(
+                json.dumps({"schema": "source_reference_artifact.v1", "references": []}, ensure_ascii=False),
+                encoding="utf-8",
+            )
             citation_path.write_text(
-                json.dumps(
-                    {
-                        "meta": {"language": "zh-CN", "scope": {"section_title": "Introduction", "line_start": 1, "line_end": 1}},
-                        "summary": "global citation summary",
-                        "items": [],
-                        "unmapped_mentions": [],
-                        "report_md": "",
-                    },
-                    ensure_ascii=False,
-                ),
+                json.dumps(canonical_citation(items=[], unresolved=[]), ensure_ascii=False),
                 encoding="utf-8",
             )
             matching_path.write_text(

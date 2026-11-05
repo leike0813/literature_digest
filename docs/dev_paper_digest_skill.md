@@ -91,10 +91,11 @@ init_runtime
 
 ### Rendering
 
-- 模板：`assets/templates/`；render context schema：`assets/render_schemas/`。
+- 模板：`assets/templates/`。`references.json` 与 `citation_analysis.json` 的模板渲染 canonical artifact 对象，并对渲染后的实际 JSON 使用 `assets/render_schemas/` 中的 artifact schema 校验；Markdown 模板使用 context schema。
+- `references.json` 是 `source_reference_artifact.v1`（`{schema, references}`，每项含 `sourceReferenceId`、`extraction`、`bibliography`、`matching`）；`citation_analysis.json` 是 `citation_analysis_artifact.v1`（`{schema, meta, summary, timeline, items, unresolved}`），其 item/timeline ID 引用 References 的 `sourceReferenceId`。`citation_analysis.md` 从 Citation DB 内容独立派生，不嵌入 canonical JSON。
 - digest context 含 `digest_slots`、`digest_sections`、`section_summaries` 与固定标题；标题来自 persisted profile，非 zh/en 语言使用 `digest_heading_translations`。
 - score context 来自 `literature_score` 与 SQLite rubric snapshot，产物 schema 为 `literature_score.v2`；`dimensions` 固定 6 项，权重顺序统一为 25/20/15/15/15/10，最后一项为 `writing_quality`。
-- 渲染后校验 schema、登记 `artifact_registry`，并把 stdout JSON 镜像写入 `result_json_path`。
+- 渲染后完成 schema、跨产物 ID、mention 覆盖校验，登记 `artifact_registry`，并把 stdout JSON 镜像写入 `result_json_path`。
 
 ## literature-digest Runtime
 

@@ -1,6 +1,7 @@
 import sys
 import tempfile
 import unittest
+import uuid
 from pathlib import Path
 
 
@@ -395,10 +396,10 @@ class RuntimeDbTests(unittest.TestCase):
                         "exclude_terms": ["unrelated retrieval"],
                     },
                 )
-                payload = runtime_db.fetch_citation_payload(connection, report_md="## Report\n")
+                payload = runtime_db.fetch_citation_payload(connection)
                 digest_context = runtime_db.build_digest_render_context(connection)
                 references_context = runtime_db.build_references_render_context(connection)
-                citation_context = runtime_db.build_citation_render_context(connection, "## Report\n")
+                citation_context = runtime_db.build_citation_render_context(connection)
                 report_context = runtime_db.build_citation_report_render_context(connection)
                 matching_context = runtime_db.build_literature_matching_metadata_render_context(connection)
                 self.assertEqual(payload["meta"]["scope"]["section_title"], "Introduction")
@@ -406,22 +407,36 @@ class RuntimeDbTests(unittest.TestCase):
                 self.assertIn("timeline", payload)
                 self.assertEqual(len(payload["items"]), 1)
                 self.assertEqual(len(payload["unmapped_mentions"]), 1)
-                self.assertEqual(payload["report_md"], "## Report\n")
+                self.assertNotIn("report_md", payload)
                 self.assertEqual(digest_context["language"], "zh-CN")
                 self.assertEqual(digest_context["digest_slots"]["tldr"]["paragraphs"], ["digest body"])
                 self.assertEqual(digest_context["section_summaries"][0]["source_heading"], "Introduction")
-                self.assertEqual(references_context["items"][0]["title"], "Paper A")
-                self.assertEqual(citation_context["citation_analysis"]["report_md"], "## Report\n")
-                self.assertEqual(citation_context["citation_analysis"]["summary"], "global citation summary")
-                self.assertEqual(citation_context["citation_analysis"]["items"][0]["topic"], "technical background")
+                references_artifact = references_context["source_reference_artifact"]
+                self.assertEqual(references_artifact["schema"], "source_reference_artifact.v1")
+                self.assertEqual(references_artifact["references"][0]["bibliography"]["title"], "Paper A")
+                citation_artifact = citation_context["citation_analysis"]
+                self.assertEqual(citation_artifact["schema"], "citation_analysis_artifact.v1")
+                self.assertNotIn("report_md", citation_artifact)
+                self.assertEqual(citation_artifact["summary"], "global citation summary")
+                citation_item = citation_artifact["items"][0]
+                self.assertEqual(citation_item["sourceReferenceId"], references_artifact["references"][0]["sourceReferenceId"])
+                self.assertEqual(citation_item["topic"], "technical background")
                 self.assertEqual(
-                    citation_context["citation_analysis"]["items"][0]["usage"],
+                    citation_item["usage"],
                     "Used to establish the technical background of the method.",
                 )
-                self.assertEqual(citation_context["citation_analysis"]["items"][0]["keywords"], ["transformer", "background"])
-                self.assertTrue(citation_context["citation_analysis"]["items"][0]["is_key_reference"])
-                self.assertEqual(citation_context["citation_analysis"]["items"][0]["citation_label"], "[1]")
-                self.assertEqual(citation_context["citation_analysis"]["items"][0]["author_year_label"], "Smith, 2020")
+                self.assertEqual(citation_item["keywords"], ["transformer", "background"])
+                self.assertIsNone(citation_item["role_in_context"])
+                self.assertIsNone(citation_item["key_reference_reason"])
+                self.assertEqual(
+                    citation_artifact["timeline"]["early"]["sourceReferenceIds"],
+                    [references_artifact["references"][0]["sourceReferenceId"]],
+                )
+                self.assertEqual(citation_artifact["timeline"]["mid"]["sourceReferenceIds"], [])
+                unresolved_mentions = citation_artifact["unresolved"]
+                self.assertEqual([mention["mention_id"] for mention in unresolved_mentions], ["m00002"])
+                self.assertEqual(unresolved_mentions[0]["reason"], "ambiguous")
+                self.assertIsNone(unresolved_mentions[0]["ref_number_hint"])
                 self.assertEqual(report_context["scope"]["section_title"], "Introduction")
                 self.assertEqual(report_context["summary"], "global citation summary")
                 self.assertEqual(report_context["grouped_items"][0]["function_label"], "Background")
@@ -433,6 +448,206 @@ class RuntimeDbTests(unittest.TestCase):
                 self.assertEqual(report_context["grouped_items"][0]["items"][0]["keywords"], ["transformer", "background"])
                 self.assertEqual(matching_context["literature_matching_metadata"]["schema"], "literature_matching_metadata.v1")
                 self.assertEqual(matching_context["literature_matching_metadata"]["key_terms"], ["paper summarization"])
+
+    def test_reference_source_ids_survive_updates_and_reopen(self):
+        runtime_db = load_runtime_db_module()
+        with tempfile.TemporaryDirectory() as td:
+            db_path = Path(td) / ".literature_digest_tmp" / "literature_digest.db"
+            runtime_db.initialize_database(db_path)
+            with runtime_db.connect_db(db_path) as connection:
+                runtime_db.store_reference_items(
+                    connection,
+                    [
+                        {
+                            "ref_index": 0,
+                            "author": ["Smith"],
+                            "title": "Paper A",
+                            "year": 2020,
+                            "raw": "[1] Smith",
+                            "confidence": 0.9,
+                        },
+                        {
+                            "ref_index": 1,
+                            "author": ["Jones"],
+                            "title": "Paper B",
+                            "year": 2021,
+                            "raw": "[2] Jones",
+                            "confidence": 0.8,
+                            "sourceReferenceId": "explicit-reference-id",
+                        },
+                    ],
+                )
+                connection.commit()
+
+                generated_id = runtime_db.fetch_reference_items(connection)[0]["sourceReferenceId"]
+                self.assertNotEqual(generated_id, "0")
+                uuid.UUID(generated_id)
+                self.assertEqual(
+                    runtime_db.fetch_reference_items(connection)[1]["sourceReferenceId"],
+                    "explicit-reference-id",
+                )
+
+                runtime_db.store_reference_items(
+                    connection,
+                    [
+                        {
+                            "ref_index": 0,
+                            "author": ["Smith"],
+                            "title": "Paper A revised",
+                            "year": 2020,
+                            "raw": "[1] Smith",
+                            "confidence": 0.95,
+                            "metadata": {"DOI": "10.1000/a"},
+                        },
+                        {
+                            "ref_index": 1,
+                            "author": ["Jones"],
+                            "title": "Paper B",
+                            "year": 2021,
+                            "raw": "[2] Jones",
+                            "confidence": 0.8,
+                        },
+                    ],
+                )
+                connection.commit()
+                updated = runtime_db.fetch_reference_items(connection)
+                self.assertEqual(updated[0]["sourceReferenceId"], generated_id)
+                self.assertEqual(updated[1]["sourceReferenceId"], "explicit-reference-id")
+
+                references = runtime_db.build_references_render_context(connection)["source_reference_artifact"]["references"]
+                self.assertEqual(
+                    [reference["sourceReferenceId"] for reference in references],
+                    [generated_id, "explicit-reference-id"],
+                )
+                self.assertEqual(references[0]["bibliography"]["title"], "Paper A revised")
+                self.assertEqual(references[0]["matching"], {"DOI": "10.1000/a"})
+
+            with runtime_db.connect_db(db_path) as connection:
+                reopened = runtime_db.fetch_reference_items(connection)
+                self.assertEqual(
+                    [item["sourceReferenceId"] for item in reopened],
+                    [generated_id, "explicit-reference-id"],
+                )
+
+    def test_reference_source_ids_backfill_legacy_rows_once(self):
+        runtime_db = load_runtime_db_module()
+        with tempfile.TemporaryDirectory() as td:
+            db_path = Path(td) / ".literature_digest_tmp" / "literature_digest.db"
+            runtime_db.initialize_database(db_path)
+            with runtime_db.connect_db(db_path) as connection:
+                connection.execute(
+                    """
+                    INSERT INTO reference_items (
+                        ref_index, author_json, title, year, raw, confidence, metadata_json, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        0,
+                        '["Smith"]',
+                        "Legacy Paper",
+                        2020,
+                        "[1] Smith",
+                        0.9,
+                        '{"DOI": "10.1000/legacy"}',
+                        "2026-01-01T00:00:00Z",
+                    ),
+                )
+                connection.commit()
+
+                backfilled = runtime_db.build_references_render_context(connection)["source_reference_artifact"]["references"]
+                backfilled_id = backfilled[0]["sourceReferenceId"]
+                uuid.UUID(backfilled_id)
+                self.assertEqual(backfilled[0]["matching"], {"DOI": "10.1000/legacy"})
+                persisted = runtime_db.fetch_reference_items(connection)[0]
+                self.assertEqual(persisted["sourceReferenceId"], backfilled_id)
+
+                repeated = runtime_db.build_references_render_context(connection)["source_reference_artifact"]["references"]
+                self.assertEqual(repeated[0]["sourceReferenceId"], backfilled_id)
+
+            with runtime_db.connect_db(db_path) as connection:
+                reopened = runtime_db.build_references_render_context(connection)["source_reference_artifact"]["references"]
+                self.assertEqual(reopened[0]["sourceReferenceId"], backfilled_id)
+
+    def test_store_reference_items_rejects_invalid_identity_without_replacing_rows(self):
+        runtime_db = load_runtime_db_module()
+        with tempfile.TemporaryDirectory() as td:
+            db_path = Path(td) / ".literature_digest_tmp" / "literature_digest.db"
+            runtime_db.initialize_database(db_path)
+            with runtime_db.connect_db(db_path) as connection:
+                runtime_db.store_reference_items(
+                    connection,
+                    [
+                        {
+                            "ref_index": 0,
+                            "author": ["Smith"],
+                            "title": "Paper A",
+                            "year": 2020,
+                            "raw": "[1] Smith",
+                            "confidence": 0.9,
+                        },
+                        {
+                            "ref_index": 1,
+                            "author": ["Jones"],
+                            "title": "Paper B",
+                            "year": 2021,
+                            "raw": "[2] Jones",
+                            "confidence": 0.8,
+                        },
+                    ],
+                )
+                connection.commit()
+                before = runtime_db.fetch_reference_items(connection)
+                first_id = before[0]["sourceReferenceId"]
+
+                invalid_batches = {
+                    "conflicting_surviving_id": [
+                        {**before[0], "title": "Overwritten", "sourceReferenceId": "different-id"}
+                    ],
+                    "duplicate_id": [
+                        before[0],
+                        {**before[1], "ref_index": 2, "sourceReferenceId": first_id},
+                    ],
+                    "blank_id": [{**before[0], "sourceReferenceId": "   "}],
+                    "oversized_id": [{**before[0], "sourceReferenceId": "x" * 513}],
+                }
+                for label, batch in invalid_batches.items():
+                    with self.subTest(case=label), self.assertRaises(ValueError):
+                        runtime_db.store_reference_items(connection, batch)
+                    self.assertEqual(runtime_db.fetch_reference_items(connection), before)
+
+    def test_reference_identity_generation_restarts_after_explicit_clear(self):
+        runtime_db = load_runtime_db_module()
+        items = [
+            {
+                "ref_index": 0,
+                "author": ["Smith"],
+                "title": "Paper A",
+                "year": 2020,
+                "raw": "[1] Smith",
+                "confidence": 0.9,
+            }
+        ]
+        with tempfile.TemporaryDirectory() as td:
+            db_path = Path(td) / ".literature_digest_tmp" / "literature_digest.db"
+            runtime_db.initialize_database(db_path)
+            with runtime_db.connect_db(db_path) as connection:
+                runtime_db.store_reference_items(connection, items)
+                connection.commit()
+                original_id = runtime_db.fetch_reference_items(connection)[0]["sourceReferenceId"]
+
+                runtime_db.store_reference_items(connection, [])
+                connection.commit()
+                self.assertEqual(runtime_db.fetch_reference_items(connection), [])
+                self.assertEqual(
+                    runtime_db.build_references_render_context(connection)["source_reference_artifact"]["references"],
+                    [],
+                )
+
+                runtime_db.store_reference_items(connection, items)
+                connection.commit()
+                replacement_id = runtime_db.fetch_reference_items(connection)[0]["sourceReferenceId"]
+                self.assertNotEqual(replacement_id, original_id)
+                uuid.UUID(replacement_id)
 
     def test_store_and_fetch_reference_parse_candidates(self):
         runtime_db = load_runtime_db_module()
