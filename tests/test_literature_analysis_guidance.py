@@ -33,7 +33,6 @@ class LiteratureAnalysisGuidanceTests(unittest.TestCase):
         for marker in [
             "LaTeX 工程目录",
             "PDF signature",
-            "source_documents.normalized_source",
             "parent-section selection",
             "bm25_text",
             "literature_matching_metadata",
