@@ -4209,10 +4209,7 @@ def _reference_quality_is_placeholder_title(normalized_title: str) -> bool:
 
 
 def _reference_quality_is_publication_metadata_only(normalized_title: str, content_tokens: list[str]) -> bool:
-    marker = _reference_quality_bibliographic_marker(normalized_title)
-    if marker is None:
-        return False
-    if len(content_tokens) <= 1:
+    if len(content_tokens) <= 1 and _reference_quality_bibliographic_marker(normalized_title) is not None:
         return True
     metadata_tokens = {
         "cvpr",
